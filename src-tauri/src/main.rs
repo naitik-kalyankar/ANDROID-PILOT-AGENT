@@ -545,6 +545,8 @@ const PYTHON_BASE: &str = "https://github.com/astral-sh/python-build-standalone/
 
 const SCRIPT_PORTABLE: &str = include_str!("../../scripts/portable.py");
 const SCRIPT_PERSONA: &str = include_str!("../../scripts/phone_persona.py");
+const SCRIPT_POST_REEL: &str = include_str!("../../scripts/post_reel.py");
+const SCRIPT_REMOTE_POST: &str = include_str!("../../scripts/remote_post.py");
 
 fn python_exe(app: &AppHandle) -> Option<PathBuf> {
     let root = app.path().app_local_data_dir().ok()?.join("python").join("python");
@@ -583,12 +585,13 @@ async fn ensure_python(app: &AppHandle, sh: &Shared) -> Result<PathBuf, String> 
     python_exe(app).ok_or_else(|| "Python was unpacked but not found.".to_string())
 }
 
-/// Runs one of the embedded scripts with this laptop's own Python and adb. The phone is chosen by serial; state lives in the app's folder.
-fn run_script(app: &AppHandle, python: &std::path::Path, script: &str, args: &[&str], timeout_s: u64) -> Result<String, String> {
+/// Runs one of the embedded scripts with this laptop's own Python and adb, for one phone (ANDROID_SERIAL). State lives in the app's folder.
+/// Returns (exit code, stdout, stderr).
+fn run_script_raw(app: &AppHandle, python: &std::path::Path, script: &str, args: &[&str], serial: Option<&str>, timeout_s: u64) -> Result<(i32, String, String), String> {
     let data = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
     let dir = data.join("scripts");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    for (name, text) in [("portable.py", SCRIPT_PORTABLE), ("phone_persona.py", SCRIPT_PERSONA)] {
+    for (name, text) in [("portable.py", SCRIPT_PORTABLE), ("phone_persona.py", SCRIPT_PERSONA), ("post_reel.py", SCRIPT_POST_REEL), ("remote_post.py", SCRIPT_REMOTE_POST)] {
         std::fs::write(dir.join(name), text).map_err(|e| e.to_string())?;
     }
     let state = data.join("state");
@@ -601,6 +604,9 @@ fn run_script(app: &AppHandle, python: &std::path::Path, script: &str, args: &[&
     let mut cmd = std::process::Command::new(python);
     cmd.arg(dir.join(script)).args(args).current_dir(&dir).env("PATH", path_var).env("POSTING_STATE_DIR", &state).env("PYTHONDONTWRITEBYTECODE", "1").env("PYTHONIOENCODING", "utf-8")
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    if let Some(sn) = serial {
+        cmd.env("ANDROID_SERIAL", sn);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -620,12 +626,60 @@ fn run_script(app: &AppHandle, python: &std::path::Path, script: &str, args: &[&
         }
     }
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    if out.status.success() {
-        Ok(text)
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr).to_string();
-        Err(format!("{}{}", text.lines().last().unwrap_or(""), err.lines().last().unwrap_or("")).trim().to_string())
+    Ok((out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string()))
+}
+
+fn run_script(app: &AppHandle, python: &std::path::Path, script: &str, args: &[&str], timeout_s: u64) -> Result<String, String> {
+    let (code, out, err) = run_script_raw(app, python, script, args, None, timeout_s)?;
+    if code == 0 { Ok(out) } else { Err(format!("{}{}", out.lines().last().unwrap_or(""), err.lines().last().unwrap_or("")).trim().to_string()) }
+}
+
+/// The whole of a "post" job: validate everything the dashboard sent, then run the same poster the main Mac uses. Dry run = stop before Share.
+async fn post_job(app: &AppHandle, sh: &Shared, settings: &Settings, serial: &str, args: &serde_json::Value) -> (bool, String) {
+    let rel = args["clip"].as_str().unwrap_or("");
+    let caption = args["caption"].as_str().unwrap_or("");
+    let profile = args["profile"].as_u64().unwrap_or(0);
+    let dry = args["dry"].as_bool().unwrap_or(true);
+    let video = rel.rsplit('.').next().map(|e| e.to_lowercase()).unwrap_or_default();
+    if clean_path(rel).is_none() || !["mp4", "mov", "m4v"].contains(&video.as_str()) {
+        return (false, "That clip name is not allowed.".into());
+    }
+    if caption.chars().count() > 2200 || caption.chars().any(|c| c.is_control() && c != '\n') || !(profile == 1 || profile == 2) {
+        return (false, "The caption or profile was not valid.".into());
+    }
+    let root = clips_root(app, settings);
+    let full = root.join(rel);
+    let inside = match (std::fs::canonicalize(&root), std::fs::canonicalize(&full)) {
+        (Ok(r), Ok(f)) => f.starts_with(r) && f.is_file(),
+        _ => false,
+    };
+    if !inside {
+        return (false, "That clip is not on this laptop yet. Send it to the laptop first.".into());
+    }
+    let python = match ensure_python(app, sh).await {
+        Ok(p) => p,
+        Err(e) => return (false, e),
+    };
+    let (a, ser, cap) = (app.clone(), serial.to_string(), caption.to_string());
+    let full_s = full.to_string_lossy().into_owned();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let prof = profile.to_string();
+        let mut argv: Vec<&str> = vec![&full_s, "--caption", &cap, "--profile", &prof];
+        if !dry {
+            argv.push("--share");
+        }
+        run_script_raw(&a, &python, "remote_post.py", &argv, Some(&ser), 900)
+    })
+    .await;
+    match res {
+        Ok(Ok((0, out, _))) => {
+            let last = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(160).collect::<String>();
+            (true, if dry { format!("Dry run done. Nothing was posted. {last}") } else { format!("Posted. {last}") })
+        }
+        Ok(Ok((3, _, err))) => (false, format!("Nothing was posted. {}", err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(160).collect::<String>())),
+        Ok(Ok((_, _, err))) => (false, format!("It stopped after Share was tapped. Check the profile on the phone before trying again. {}", err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(120).collect::<String>())),
+        Ok(Err(e)) => (false, e),
+        Err(e) => (false, e.to_string()),
     }
 }
 
@@ -732,7 +786,7 @@ fn scan_phone(app: &AppHandle, serial: &str) -> serde_json::Value {
 async fn run_job(app: &AppHandle, client: &reqwest::Client, base: &str, key: &SigningKey, settings: &Settings, sh: &Shared, job: &serde_json::Value) {
     let (id, kind, serial) = (job["id"].as_str().unwrap_or(""), job["kind"].as_str().unwrap_or(""), job["serial"].as_str().unwrap_or(""));
     let id_ok = id.len() == 16 && id.chars().all(|c| c.is_ascii_hexdigit());
-    if !id_ok || !["scan", "screenshot", "learn"].contains(&kind) {
+    if !id_ok || !["scan", "screenshot", "learn", "post"].contains(&kind) {
         log(sh, "warn", "Ignored a request this app does not support.");
         return;
     }
@@ -754,6 +808,19 @@ async fn run_job(app: &AppHandle, client: &reqwest::Client, base: &str, key: &Si
     if settings.remote_off {
         log(sh, "info", &format!("Refused a {kind} request for {}: remote requests are switched off here.", phone.model));
         let _ = signed_post(client, base, key, &settings.device_id, "/api/agent/result", result(false, "Remote requests are switched off on this laptop.", None)).await;
+        return;
+    }
+    if kind == "post" {
+        let dry = job["args"]["dry"].as_bool().unwrap_or(true);
+        if !settings.remote_posting {
+            log(sh, "info", &format!("Refused to post on {}: remote learning and posting is switched off here.", phone.model));
+            let _ = signed_post(client, base, key, &settings.device_id, "/api/agent/result", result(false, "Remote learning and posting is switched off on this laptop. Turn it on in the agent app’s Settings.", None)).await;
+            return;
+        }
+        log(sh, "info", &format!("Dashboard asked to {} a reel on {} (profile {}): {}", if dry { "dry-run" } else { "POST" }, phone.model, job["args"]["profile"], job["args"]["clip"].as_str().unwrap_or("").chars().take(80).collect::<String>()));
+        let (ok, msg) = post_job(app, sh, settings, serial, &job["args"]).await;
+        log(sh, if ok { "info" } else { "warn" }, &msg);
+        let _ = signed_post(client, base, key, &settings.device_id, "/api/agent/result", result(ok, &msg, None)).await;
         return;
     }
     if kind == "learn" {
