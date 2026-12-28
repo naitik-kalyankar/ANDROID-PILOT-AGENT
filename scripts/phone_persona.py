@@ -14,7 +14,8 @@ It never posts, never taps Archive/Delete/Share, and only reads the screen (uiau
 Nothing here is imported by the live posting scripts yet; they keep working exactly as before.
 """
 import argparse
-from portable import try_lock
+from portable import try_lock, unlock
+import hashlib
 import json
 import os
 import re
@@ -178,6 +179,61 @@ def learn(serial, persona):
     lock.close()
 
 
+def pfp_fingerprint(serial, box, w, h):
+    """Hash of the middle of the profile picture, from a raw screenshot (standard library only). Same picture = same hash."""
+    raw = subprocess.run(["adb", "-s", serial, "exec-out", "screencap"], capture_output=True, timeout=40).stdout
+    off = len(raw) - w * h * 4  # a 12 or 16 byte header comes first
+    if off not in (12, 16):
+        return ""
+    x0, y0, x1, y1 = box
+    mx, my = (x1 - x0) // 5, (y1 - y0) // 5
+    h_ = hashlib.sha1()
+    for y in range(y0 + my, y1 - my):
+        start = off + (y * w + x0 + mx) * 4
+        h_.update(raw[start:start + (x1 - x0 - 2 * mx) * 4])
+    return h_.hexdigest()[:16]
+
+
+def check(serial, persona, pid):
+    """Open ONE profile's Instagram, read its username and picture, and say what changed since the last look. Only reads."""
+    lock = take_lock()
+    prof = persona["profiles"].get(str(pid)) or persona["profiles"].get(pid)
+    if not prof:
+        sys.exit(f"Profile {pid} was not found on this phone. Use Learn this phone first.")
+    w, h = persona["screen"]["width"], persona["screen"]["height"]
+    sh(serial, f"am force-stop --user {prof['user']} {PACKAGE}")
+    time.sleep(1.5)
+    sh(serial, f"am start --user {prof['user']} -n {prof['launcher']}" if prof["launcher"] else f"monkey --user {prof['user']} -p {PACKAGE} 1")
+    time.sleep(7)
+    els = dump_ui(serial)
+    tab = next((e for e in els if (e["desc"] or e["text"]).strip().startswith("Profile") and e["rid"].endswith("tab")), None) or next((e for e in els if (e["desc"] or e["text"]).strip() == "Profile"), None)
+    if not els or not tab:
+        sh(serial, "input keyevent KEYCODE_HOME")
+        sys.exit("Could not read the Instagram screen (a video may be playing). Nothing was changed; try again.")
+    x0, y0, x1, y1 = tab["box"]
+    sh(serial, f"input tap {(x0 + x1) // 2} {(y0 + y1) // 2}")
+    time.sleep(3.5)
+    pe = dump_ui(serial)
+    acct = next((e["text"] for e in pe if e["rid"].endswith("action_bar_title") and e["text"]), "")
+    pic = next((e["box"] for e in pe if e["rid"].endswith("row_profile_header_imageview")), None)
+    finger = pfp_fingerprint(serial, pic, w, h) if pic else ""
+    sh(serial, "input keyevent KEYCODE_HOME")
+    lock.close()
+    if not acct:
+        sys.exit("Could not read the username from the profile page. Nothing was changed.")
+    changed = []
+    if prof.get("account") and prof["account"] != acct:
+        changed.append("username")
+    if prof.get("pfpHash") and finger and prof["pfpHash"] != finger:
+        changed.append("picture")
+    first = not prof.get("account")
+    prof["account"] = acct
+    if finger:
+        prof["pfpHash"] = finger
+    prof["checkedAt"] = int(time.time())
+    print("CHECK " + json.dumps({"profile": int(pid), "account": acct, "changed": changed, "first": first, "picture": bool(finger)}))
+
+
 def scale_point(persona, cx, cy):
     """Pixel position on THIS phone for an anchor saved as fractions of the screen."""
     return int(cx * persona["screen"]["width"]), int(cy * persona["screen"]["height"])
@@ -189,10 +245,21 @@ def main():
     g.add_argument("--scan", action="store_true")
     g.add_argument("--learn", action="store_true")
     g.add_argument("--show", action="store_true")
+    g.add_argument("--busy", action="store_true", help="print busy when a post or an edit job is using the phone, else free")
+    g.add_argument("--check", action="store_true", help="re-read one profile's username and picture (needs --profile)")
     g.add_argument("--list", action="store_true")
     ap.add_argument("--serial")
+    ap.add_argument("--profile", type=int)
     ap.add_argument("--no-save", action="store_true", help="print the persona, do not write the file")
     a = ap.parse_args()
+    if a.busy:
+        STATE.mkdir(parents=True, exist_ok=True)
+        fh = open(LOCK, "a+")
+        free = try_lock(fh)
+        if free:
+            unlock(fh)
+        print("free" if free else "busy")
+        return
     if a.list:
         for p in sorted(PERSONAS.glob("*.json")):
             d = json.loads(p.read_text())
@@ -207,7 +274,7 @@ def main():
     if old:  # keep what was learned before when only re-scanning
         for pid, prof in persona["profiles"].items():
             before = old.get("profiles", {}).get(pid, {})
-            for k in ("anchors", "account"):
+            for k in ("anchors", "account", "pfpHash", "checkedAt"):
                 if before.get(k):
                     prof[k] = before[k]
         for k in ("learnedAt", "anchorsLearned"):
@@ -215,6 +282,10 @@ def main():
                 persona[k] = old[k]
     if a.learn:
         learn(serial, persona)
+    if a.check:
+        if a.profile not in (1, 2):
+            sys.exit("--check needs --profile 1 or 2")
+        check(serial, persona, a.profile)
     if a.no_save:
         print(json.dumps(persona, indent=2, ensure_ascii=False))
     else:

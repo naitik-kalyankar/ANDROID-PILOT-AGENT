@@ -34,3 +34,19 @@ else:
             fcntl.flock(fh, fcntl.LOCK_UN)
         except OSError:
             pass
+
+
+def phone_choice(state_dir, serial, profile=None):
+    """None when this phone (and profile) may be used for posting and editing, else a short reason. Missing settings mean "on".
+    Settings live in <state dir>/phone-prefs.json: {"phones": {"<serial>": {"on": bool, "profiles": {"1": bool, "2": bool}}}}."""
+    import json
+    try:
+        with open(os.path.join(str(state_dir), "phone-prefs.json"), encoding="utf-8") as fh:
+            mine = (json.load(fh).get("phones") or {}).get(serial) or {}
+    except (OSError, ValueError):
+        return None
+    if mine.get("on") is False:
+        return "this phone is switched off for posting and editing"
+    if profile is not None and (mine.get("profiles") or {}).get(str(profile)) is False:
+        return f"Profile {profile} is switched off on this phone"
+    return None
