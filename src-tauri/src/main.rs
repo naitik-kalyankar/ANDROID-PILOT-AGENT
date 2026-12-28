@@ -103,10 +103,30 @@ fn key_entry() -> Result<keyring::Entry, String> {
     keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).map_err(|e| e.to_string())
 }
 
+/// The key is read from the keychain once and kept in memory, so macOS asks for permission once, not on every status check.
+/// A refusal is remembered for five minutes so the prompt doesn't keep popping up.
+static KEY_CACHE: Mutex<Option<(Option<SigningKey>, u64)>> = Mutex::new(None);
+
 fn load_key() -> Option<SigningKey> {
-    let b64 = key_entry().ok()?.get_password().ok()?;
-    let bytes: [u8; 32] = B64.decode(b64).ok()?.try_into().ok()?;
-    Some(SigningKey::from_bytes(&bytes))
+    let mut cache = KEY_CACHE.lock().ok()?;
+    if let Some((key, at)) = cache.as_ref() {
+        if key.is_some() || now().saturating_sub(*at) < 300 {
+            return key.clone();
+        }
+    }
+    let key = (|| {
+        let b64 = key_entry().ok()?.get_password().ok()?;
+        let bytes: [u8; 32] = B64.decode(b64).ok()?.try_into().ok()?;
+        Some(SigningKey::from_bytes(&bytes))
+    })();
+    *cache = Some((key.clone(), now()));
+    key
+}
+
+fn remember_key(key: Option<SigningKey>) {
+    if let Ok(mut c) = KEY_CACHE.lock() {
+        *c = Some((key, now()));
+    }
 }
 
 /// Headers that prove this laptop sent exactly this request, just now, once.
@@ -266,6 +286,7 @@ async fn pair_device(app: AppHandle, sh: Sh<'_>, relay_url: String, name: String
     let body: serde_json::Value = res.json().await.map_err(|_| "Unexpected answer from the relay.".to_string())?;
     let device_id = body["deviceId"].as_str().filter(|d| d.len() == 16 && d.chars().all(|c| c.is_ascii_hexdigit())).ok_or("Unexpected answer from the relay.")?.to_string();
     key_entry()?.set_password(&B64.encode(key.to_bytes())).map_err(|e| format!("Could not store the key in the system keychain: {e}"))?;
+    remember_key(Some(key.clone()));
     let path = settings_path(&app).ok_or("No settings folder")?;
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::write(&path, serde_json::to_string_pretty(&Settings { relay_url: url, name, device_id: device_id.clone(), clips_root: load_settings(&app).clips_root }).unwrap()).map_err(|e| e.to_string())?;
@@ -280,6 +301,7 @@ fn forget_connection(app: AppHandle, sh: Sh) {
     if let Ok(e) = key_entry() {
         let _ = e.delete_credential();
     }
+    remember_key(None);
     if let Some(p) = settings_path(&app) {
         let _ = std::fs::remove_file(p);
     }
