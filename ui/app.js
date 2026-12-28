@@ -1,3 +1,4 @@
+const DEFAULT_RELAY = "https://twinbros.ripplecut.in"  // the owner's live dashboard; users only need a pairing code
 const { invoke } = window.__TAURI__.core
 const $ = (id) => document.getElementById(id)
 const text = (id, v) => { $(id).textContent = v }
@@ -38,7 +39,7 @@ async function loadStatus() {
   text("f-relay", s.relay_url || "–"); text("f-name", s.name || "–"); text("f-last", ago(b.last_ok))
   text("root", s.clips_root); $("send-mac").disabled = !s.paired
   text("a-version", s.version); text("a-os", s.os === "macos" ? "macOS" : s.os === "windows" ? "Windows" : s.os)
-  if (!formFilled) { $("relay").value = s.relay_url; $("name").value = s.name; formFilled = true }
+  if (!formFilled) { $("relay").value = s.relay_url || DEFAULT_RELAY; $("name").value = s.name; formFilled = true }
   $("paired-note").hidden = !s.paired
   text("paired-note", s.paired ? `Paired as device ${s.device_id}. Pair again only to replace this identity.` : "")
 }
