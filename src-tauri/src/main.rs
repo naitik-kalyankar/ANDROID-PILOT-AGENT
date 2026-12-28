@@ -39,6 +39,9 @@ struct Settings {
     device_id: String,
     #[serde(default)]
     clips_root: String,
+    /// True when the owner of this laptop has switched off remote scans and screenshots (default: allowed).
+    #[serde(default)]
+    remote_off: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -163,14 +166,16 @@ async fn bridge_loop(app: AppHandle, sh: Arc<Shared>) {
                     set_bridge(&sh, "connecting", "", false);
                 }
                 let base = settings.relay_url.trim_end_matches('/');
-                let mut req = client.get(format!("{base}/api/agent/ping"));
-                for (k, v) in sign(&key, &settings.device_id, "GET", "/api/agent/ping", b"") {
-                    req = req.header(k, v);
-                }
-                match req.send().await {
+                let phones = phone_report(&app).await;
+                let body = serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "os": std::env::consts::OS, "phones": phones }).to_string();
+                match signed_post(&client, base, &key, &settings.device_id, "/api/agent/report", body).await {
                     Ok(r) if r.status().is_success() => {
                         fails = 0;
                         set_bridge(&sh, "connected", "", true);
+                        let jobs = r.json::<serde_json::Value>().await.ok().and_then(|v| v["commands"].as_array().cloned()).unwrap_or_default();
+                        for job in jobs.iter().take(4) {
+                            run_job(&app, &client, base, &key, &settings, &sh, job).await;
+                        }
                         sync_transfers(&client, clips_root(&app, &settings), &sh, &settings, &key).await;
                         15
                     }
@@ -219,6 +224,7 @@ struct Status {
     paired: bool,
     device_id: String,
     clips_root: String,
+    remote_allowed: bool,
 }
 
 #[tauri::command]
@@ -235,6 +241,7 @@ fn get_status(app: AppHandle, sh: Sh) -> Status {
         paired: !s.device_id.is_empty() && load_key().is_some(),
         device_id: s.device_id.clone(),
         clips_root: root,
+        remote_allowed: !s.remote_off,
     }
 }
 
@@ -289,7 +296,7 @@ async fn pair_device(app: AppHandle, sh: Sh<'_>, relay_url: String, name: String
     remember_key(Some(key.clone()));
     let path = settings_path(&app).ok_or("No settings folder")?;
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    std::fs::write(&path, serde_json::to_string_pretty(&Settings { relay_url: url, name, device_id: device_id.clone(), clips_root: load_settings(&app).clips_root }).unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&path, serde_json::to_string_pretty(&Settings { relay_url: url, name, device_id: device_id.clone(), clips_root: load_settings(&app).clips_root, remote_off: load_settings(&app).remote_off }).unwrap()).map_err(|e| e.to_string())?;
     log(&sh, "info", &format!("Paired as device {device_id}. The private key stays in the system keychain."));
     sh.wake.notify_one();
     Ok(())
@@ -518,6 +525,150 @@ fn list_phones(app: AppHandle) -> Result<Vec<Phone>, String> {
             Some(Phone { serial: parts[0].into(), model, state: parts[1].into() })
         })
         .collect())
+}
+
+// ---- Phones and remote jobs -------------------------------------------------------------------------------------------------
+// The dashboard can ask for exactly two read-only jobs on a phone plugged into this laptop: "scan" and "screenshot". Nothing else
+// is ever run: the job name must be one of these two, and the phone must be one this laptop's own adb lists right now.
+
+fn adb_run(app: &AppHandle, args: &[&str]) -> Option<Vec<u8>> {
+    let out = adb_command(app).args(args).output().ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+fn adb_text(app: &AppHandle, serial: &str, shell: &str) -> String {
+    adb_run(app, &["-s", serial, "shell", shell]).map(|b| String::from_utf8_lossy(&b).trim().to_string()).unwrap_or_default()
+}
+
+fn plain(s: &str, max: usize) -> String {
+    s.chars().filter(|c| c.is_alphanumeric() || " ._:()+-".contains(*c)).take(max).collect()
+}
+
+fn size_of(text: &str) -> Option<(u32, u32)> {
+    let last = text.lines().last()?.rsplit(':').next()?.trim().to_string();
+    let (w, h) = last.split_once('x')?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+/// Phones this laptop sees, with a few facts about each ready one (model, Android version, screen, battery).
+fn phones_now(app: &AppHandle) -> Vec<serde_json::Value> {
+    let Ok(list) = list_phones(app.clone()) else { return vec![] };
+    list.into_iter()
+        .take(8)
+        .map(|p| {
+            let mut v = serde_json::json!({ "serial": p.serial, "model": plain(&p.model, 40), "state": plain(&p.state, 20) });
+            if p.state == "device" {
+                v["android"] = plain(&adb_text(app, &p.serial, "getprop ro.build.version.release"), 12).into();
+                if let Some((w, h)) = size_of(&adb_text(app, &p.serial, "wm size")) {
+                    v["width"] = w.into();
+                    v["height"] = h.into();
+                }
+                if let Some(d) = adb_text(app, &p.serial, "wm density").lines().last().and_then(|l| l.rsplit(':').next()).and_then(|n| n.trim().parse::<u32>().ok()) {
+                    v["density"] = d.into();
+                }
+                let level = adb_text(app, &p.serial, "dumpsys battery").lines().find_map(|l| l.trim().strip_prefix("level:").and_then(|n| n.trim().parse::<u32>().ok()));
+                if let Some(b) = level {
+                    v["battery"] = b.into();
+                }
+            }
+            v
+        })
+        .collect()
+}
+
+async fn phone_report(app: &AppHandle) -> Vec<serde_json::Value> {
+    let app = app.clone();
+    match tokio::time::timeout(Duration::from_secs(25), tauri::async_runtime::spawn_blocking(move || phones_now(&app))).await {
+        Ok(Ok(v)) => v,
+        _ => vec![],
+    }
+}
+
+/// What this phone looks like, read-only: model, Android version, screen, which Android users have Instagram (original + clone).
+fn scan_phone(app: &AppHandle, serial: &str) -> serde_json::Value {
+    let prop = |k: &str| plain(&adb_text(app, serial, &format!("getprop {k}")), 40);
+    let (w, h) = size_of(&adb_text(app, serial, "wm size")).unwrap_or((0, 0));
+    let density = adb_text(app, serial, "wm density").lines().last().and_then(|l| l.rsplit(':').next()).and_then(|n| n.trim().parse::<u32>().ok()).unwrap_or(0);
+    let users: Vec<u32> = adb_text(app, serial, "pm list users").lines().filter_map(|l| l.split("UserInfo{").nth(1)?.split(':').next()?.parse().ok()).collect();
+    let profiles: Vec<serde_json::Value> = users
+        .iter()
+        .take(6)
+        .filter(|u| adb_text(app, serial, &format!("pm list packages --user {u} com.instagram.android")).contains("com.instagram.android"))
+        .map(|u| serde_json::json!({ "user": u, "instagram": true }))
+        .collect();
+    let keyboard = adb_text(app, serial, "pm list packages com.android.adbkeyboard").contains("adbkeyboard");
+    serde_json::json!({
+        "manufacturer": prop("ro.product.manufacturer"), "model": prop("ro.product.model"), "android": prop("ro.build.version.release"), "sdk": prop("ro.build.version.sdk"),
+        "width": w, "height": h, "density": density, "profiles": profiles, "adbKeyboard": keyboard, "learnedAt": now(),
+    })
+}
+
+async fn run_job(app: &AppHandle, client: &reqwest::Client, base: &str, key: &SigningKey, settings: &Settings, sh: &Shared, job: &serde_json::Value) {
+    let (id, kind, serial) = (job["id"].as_str().unwrap_or(""), job["kind"].as_str().unwrap_or(""), job["serial"].as_str().unwrap_or(""));
+    let id_ok = id.len() == 16 && id.chars().all(|c| c.is_ascii_hexdigit());
+    if !id_ok || !["scan", "screenshot"].contains(&kind) {
+        log(sh, "warn", "Ignored a request this app does not support.");
+        return;
+    }
+    let result = |ok: bool, message: &str, persona: Option<serde_json::Value>| {
+        let mut b = serde_json::json!({ "id": id, "ok": ok, "message": message });
+        if let Some(p) = persona {
+            b["persona"] = p;
+        }
+        b.to_string()
+    };
+    let known = {
+        let a = app.clone();
+        tauri::async_runtime::spawn_blocking(move || list_phones(a).unwrap_or_default()).await.unwrap_or_default()
+    };
+    let Some(phone) = known.iter().find(|p| p.serial == serial && p.state == "device") else {
+        let _ = signed_post(client, base, key, &settings.device_id, "/api/agent/result", result(false, "That phone is not connected to this laptop.", None)).await;
+        return;
+    };
+    if settings.remote_off {
+        log(sh, "info", &format!("Refused a {kind} request for {}: remote requests are switched off here.", phone.model));
+        let _ = signed_post(client, base, key, &settings.device_id, "/api/agent/result", result(false, "Remote requests are switched off on this laptop.", None)).await;
+        return;
+    }
+    log(sh, "info", &format!("Dashboard asked for a {kind} of {}.", phone.model));
+    let serial_owned = serial.to_string();
+    if kind == "scan" {
+        let a = app.clone();
+        let persona = tauri::async_runtime::spawn_blocking(move || scan_phone(&a, &serial_owned)).await.ok();
+        let ok = persona.is_some();
+        let _ = signed_post(client, base, key, &settings.device_id, "/api/agent/result", result(ok, if ok { "Scanned." } else { "The scan failed." }, persona)).await;
+        log(sh, "info", if ok { "Phone scanned." } else { "The phone scan failed." });
+        return;
+    }
+    // screenshot
+    let a = app.clone();
+    let png = tauri::async_runtime::spawn_blocking(move || adb_run(&a, &["-s", &serial_owned, "exec-out", "screencap", "-p"])).await.ok().flatten();
+    let Some(png) = png.filter(|b| b.len() > 1000 && b.len() <= 8 * 1024 * 1024 && b.starts_with(&[0x89, b'P', b'N', b'G'])) else {
+        let _ = signed_post(client, base, key, &settings.device_id, "/api/agent/result", result(false, "Could not capture the screen.", None)).await;
+        log(sh, "warn", "Screenshot failed.");
+        return;
+    };
+    let url = match signed_post(client, base, key, &settings.device_id, "/api/agent/shot-url", serde_json::json!({ "id": id }).to_string()).await {
+        Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok().and_then(|v| v["url"].as_str().map(String::from)),
+        _ => None,
+    };
+    let uploaded = match url.filter(|u| storage_ok(u)) {
+        Some(u) => matches!(client.put(&u).header("content-type", "image/png").body(png).send().await, Ok(r) if r.status().is_success()),
+        None => false,
+    };
+    let _ = signed_post(client, base, key, &settings.device_id, "/api/agent/result", result(uploaded, if uploaded { "Done." } else { "The upload failed." }, None)).await;
+    log(sh, if uploaded { "info" } else { "warn" }, if uploaded { "Screenshot sent to the dashboard." } else { "Screenshot upload failed." });
+}
+
+#[tauri::command]
+fn set_remote(app: AppHandle, sh: Sh, allowed: bool) -> Result<(), String> {
+    let mut s = load_settings(&app);
+    s.remote_off = !allowed;
+    let path = settings_path(&app).ok_or("No settings folder")?;
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&path, serde_json::to_string_pretty(&s).unwrap()).map_err(|e| e.to_string())?;
+    log(&sh, "info", if allowed { "Remote scans and screenshots are allowed." } else { "Remote scans and screenshots are switched off." });
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -801,7 +952,7 @@ fn main() {
             tauri::async_runtime::spawn(bridge_loop(handle, sh));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_status, get_logs, clear_logs, pair_device, forget_connection, list_phones, adb_status, install_platform_tools, pick_clips_folder, send_to_mac, check_update, install_update])
+        .invoke_handler(tauri::generate_handler![get_status, get_logs, clear_logs, pair_device, forget_connection, list_phones, set_remote, adb_status, install_platform_tools, pick_clips_folder, send_to_mac, check_update, install_update])
         .run(tauri::generate_context!())
         .expect("error while running the agent");
 }
@@ -899,7 +1050,7 @@ mod tests {
         let id = r.json::<serde_json::Value>().await.unwrap()["deviceId"].as_str().unwrap().to_string();
         std::fs::write(std::env::var("ID_FILE").unwrap(), &id).unwrap();
         let sh = Shared { bridge: Mutex::new(Bridge::default()), logs: Mutex::new(VecDeque::new()), log_file: Mutex::new(None), wake: tokio::sync::Notify::new() };
-        let settings = Settings { relay_url: relay.clone(), name: "t".into(), device_id: id.clone(), clips_root: root.to_string_lossy().into_owned() };
+        let settings = Settings { relay_url: relay.clone(), name: "t".into(), device_id: id.clone(), clips_root: root.to_string_lossy().into_owned(), remote_off: false };
         let want = root.join("done/2026-12-28/style1/rust test.mp4");
         for _ in 0..60 {
             sync_transfers(&c, root.clone(), &sh, &settings, &key).await;

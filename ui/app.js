@@ -41,6 +41,7 @@ async function loadStatus() {
   text("a-version", s.version); text("a-os", s.os === "macos" ? "macOS" : s.os === "windows" ? "Windows" : s.os)
   if (!formFilled) { $("relay").value = s.relay_url || DEFAULT_RELAY; $("name").value = s.name; formFilled = true }
   $("paired-note").hidden = !s.paired
+  $("remote-ok").checked = s.remote_allowed
   text("paired-note", s.paired ? `Paired as device ${s.device_id}. Pair again only to replace this identity.` : "")
 }
 
@@ -135,3 +136,7 @@ $("send-mac").addEventListener("click", async () => {
 
 loadStatus(); loadTools(); loadPhones()
 setInterval(() => { if (document.visibilityState === "visible") { loadStatus(); if (!$("p-logs").hidden) loadLogs() } }, 3000)
+
+$("remote-ok").addEventListener("change", async (e) => {
+  try { await invoke("set_remote", { allowed: e.target.checked }) } catch (err) { text("settings-msg", String(err)); e.target.checked = !e.target.checked }
+})
