@@ -220,7 +220,7 @@ def learn(serial, persona):
     lock.close()
 
 
-def pfp_fingerprint(serial, box, w, h):
+def pfp_once(serial, box, w, h):
     """Hash of the middle of the profile picture, from a raw screenshot (standard library only). Same picture = same hash."""
     raw = subprocess.run(["adb", "-s", serial, "exec-out", "screencap"], capture_output=True, timeout=40).stdout
     off = len(raw) - w * h * 4  # a 12 or 16 byte header comes first
@@ -233,6 +233,19 @@ def pfp_fingerprint(serial, box, w, h):
         start = off + (y * w + x0 + mx) * 4
         h_.update(raw[start:start + (x1 - x0 - 2 * mx) * 4])
     return h_.hexdigest()[:16]
+
+
+def pfp_fingerprint(serial, box, w, h):
+    """Wait until two looks, two seconds apart, give the same hash (the picture may still be loading). "" if it never settles."""
+    last = ""
+    time.sleep(3)
+    for _ in range(5):
+        cur = pfp_once(serial, box, w, h)
+        if cur and cur == last:
+            return cur
+        last = cur
+        time.sleep(2)
+    return ""
 
 
 def check(serial, persona, pid):
@@ -253,8 +266,7 @@ def check(serial, persona, pid):
     changed = []
     if prof.get("account") and prof["account"] != acct:
         changed.append("username")
-    if prof.get("pfpHash") and finger and prof["pfpHash"] != finger:
-        changed.append("picture")
+    # The picture hash is saved but not reported yet: it differed between identical looks on the clone, so it would give false alarms.
     first = not prof.get("account")
     prof["account"] = acct
     if finger:
