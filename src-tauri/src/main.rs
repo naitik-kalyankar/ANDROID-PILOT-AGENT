@@ -42,6 +42,9 @@ struct Settings {
     /// True when the owner of this laptop has switched off remote scans and screenshots (default: allowed).
     #[serde(default)]
     remote_off: bool,
+    /// True when the owner of this laptop lets the dashboard learn and post on its phones (default: not allowed).
+    #[serde(default)]
+    remote_posting: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -225,6 +228,7 @@ struct Status {
     device_id: String,
     clips_root: String,
     remote_allowed: bool,
+    remote_posting: bool,
 }
 
 #[tauri::command]
@@ -242,6 +246,7 @@ fn get_status(app: AppHandle, sh: Sh) -> Status {
         device_id: s.device_id.clone(),
         clips_root: root,
         remote_allowed: !s.remote_off,
+        remote_posting: s.remote_posting,
     }
 }
 
@@ -296,7 +301,7 @@ async fn pair_device(app: AppHandle, sh: Sh<'_>, relay_url: String, name: String
     remember_key(Some(key.clone()));
     let path = settings_path(&app).ok_or("No settings folder")?;
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    std::fs::write(&path, serde_json::to_string_pretty(&Settings { relay_url: url, name, device_id: device_id.clone(), clips_root: load_settings(&app).clips_root, remote_off: load_settings(&app).remote_off }).unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&path, serde_json::to_string_pretty(&Settings { relay_url: url, name, device_id: device_id.clone(), clips_root: load_settings(&app).clips_root, remote_off: load_settings(&app).remote_off, remote_posting: load_settings(&app).remote_posting }).unwrap()).map_err(|e| e.to_string())?;
     log(&sh, "info", &format!("Paired as device {device_id}. The private key stays in the system keychain."));
     sh.wake.notify_one();
     Ok(())
@@ -527,6 +532,127 @@ fn list_phones(app: AppHandle) -> Result<Vec<Phone>, String> {
         .collect())
 }
 
+// ---- Automation: the same Python scripts as the main Mac, run on this laptop ---------------------------------------------------
+// The scripts are embedded in the app (so they always match this version). Python is a small pinned download kept in the app's own
+// folder, checked against a fixed SHA-256. Nothing runs unless the owner of this laptop turned on "Allow remote learning and posting".
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const PYTHON_FILE: (&str, &str) = ("cpython-3.12.16%2B20261215-aarch64-apple-darwin-install_only_stripped.tar.gz", "608715a9847420a9928bdf8d2fb8138b85fdd688880a5f957c25513160597255");
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const PYTHON_FILE: (&str, &str) = ("cpython-3.12.16%2B20261215-x86_64-apple-darwin-install_only_stripped.tar.gz", "c6383b7e07bfda82bde259e716b1a66b57e794601bc883c4a60a14d5685fa995");
+#[cfg(windows)]
+const PYTHON_FILE: (&str, &str) = ("cpython-3.12.16%2B20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz", "51ce1061f62891598a63d3adefd55d4e6381ac82f2d2dbc7fe352511789831da");
+const PYTHON_BASE: &str = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/";
+
+const SCRIPT_PORTABLE: &str = include_str!("../../scripts/portable.py");
+const SCRIPT_PERSONA: &str = include_str!("../../scripts/phone_persona.py");
+
+fn python_exe(app: &AppHandle) -> Option<PathBuf> {
+    let root = app.path().app_local_data_dir().ok()?.join("python").join("python");
+    let exe = if cfg!(windows) { root.join("python.exe") } else { root.join("bin").join("python3") };
+    exe.is_file().then_some(exe)
+}
+
+async fn ensure_python(app: &AppHandle, sh: &Shared) -> Result<PathBuf, String> {
+    if let Some(p) = python_exe(app) {
+        return Ok(p);
+    }
+    let base = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("python");
+    log(sh, "info", "Downloading Python for the automation scripts (about 20 MB, once)…");
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(600)).build().map_err(|e| e.to_string())?;
+    let bytes = client.get(format!("{PYTHON_BASE}{}", PYTHON_FILE.0)).send().await.and_then(|r| r.error_for_status()).map_err(|e| format!("Python download failed: {e}"))?.bytes().await.map_err(|e| format!("Python download failed: {e}"))?;
+    let digest: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if digest != PYTHON_FILE.1 {
+        log(sh, "error", "The Python download did not match its checksum, so it was not installed.");
+        return Err("The Python download did not match its checksum, so nothing was installed.".into());
+    }
+    let staging = base.with_file_name("python-staging");
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let data = bytes.to_vec();
+    let st = staging.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(data));
+        tar::Archive::new(gz).unpack(&st).map_err(|e| format!("Could not unpack Python: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    std::fs::rename(staging.join("python"), base.join("python")).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(&staging);
+    python_exe(app).ok_or_else(|| "Python was unpacked but not found.".to_string())
+}
+
+/// Runs one of the embedded scripts with this laptop's own Python and adb. The phone is chosen by serial; state lives in the app's folder.
+fn run_script(app: &AppHandle, python: &std::path::Path, script: &str, args: &[&str], timeout_s: u64) -> Result<String, String> {
+    let data = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+    let dir = data.join("scripts");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    for (name, text) in [("portable.py", SCRIPT_PORTABLE), ("phone_persona.py", SCRIPT_PERSONA)] {
+        std::fs::write(dir.join(name), text).map_err(|e| e.to_string())?;
+    }
+    let state = data.join("state");
+    std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
+    let adb = adb_path(app);
+    let path_var = match std::path::Path::new(&adb).parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(d) => format!("{}{}{}", d.display(), if cfg!(windows) { ";" } else { ":" }, std::env::var("PATH").unwrap_or_default()),
+        None => std::env::var("PATH").unwrap_or_default(),
+    };
+    let mut cmd = std::process::Command::new(python);
+    cmd.arg(dir.join(script)).args(args).current_dir(&dir).env("PATH", path_var).env("POSTING_STATE_DIR", &state).env("PYTHONDONTWRITEBYTECODE", "1").env("PYTHONIOENCODING", "utf-8")
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("Could not start Python: {e}"))?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed().as_secs() > timeout_s => {
+                let _ = child.kill();
+                return Err("It took too long and was stopped.".into());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(400)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    if out.status.success() {
+        Ok(text)
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        Err(format!("{}{}", text.lines().last().unwrap_or(""), err.lines().last().unwrap_or("")).trim().to_string())
+    }
+}
+
+/// "Learn this phone": opens Instagram once per profile and records the buttons and account names, then returns the saved profile.
+async fn learn_phone(app: &AppHandle, sh: &Shared, serial: &str) -> Result<serde_json::Value, String> {
+    let python = ensure_python(app, sh).await?;
+    let (a, py, ser) = (app.clone(), python, serial.to_string());
+    tauri::async_runtime::spawn_blocking(move || {
+        run_script(&a, &py, "phone_persona.py", &["--learn", "--serial", &ser], 300)?;
+        let shown = run_script(&a, &py, "phone_persona.py", &["--show", "--serial", &ser], 60)?;
+        serde_json::from_str::<serde_json::Value>(&shown).map_err(|_| "The learn step did not produce a profile.".to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn set_remote_posting(app: AppHandle, sh: Sh, allowed: bool) -> Result<(), String> {
+    let mut s = load_settings(&app);
+    s.remote_posting = allowed;
+    let path = settings_path(&app).ok_or("No settings folder")?;
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&path, serde_json::to_string_pretty(&s).unwrap()).map_err(|e| e.to_string())?;
+    log(&sh, "info", if allowed { "The dashboard may now learn and post on phones plugged into this laptop." } else { "Remote learning and posting is switched off." });
+    Ok(())
+}
+
 // ---- Phones and remote jobs -------------------------------------------------------------------------------------------------
 // The dashboard can ask for exactly two read-only jobs on a phone plugged into this laptop: "scan" and "screenshot". Nothing else
 // is ever run: the job name must be one of these two, and the phone must be one this laptop's own adb lists right now.
@@ -606,7 +732,7 @@ fn scan_phone(app: &AppHandle, serial: &str) -> serde_json::Value {
 async fn run_job(app: &AppHandle, client: &reqwest::Client, base: &str, key: &SigningKey, settings: &Settings, sh: &Shared, job: &serde_json::Value) {
     let (id, kind, serial) = (job["id"].as_str().unwrap_or(""), job["kind"].as_str().unwrap_or(""), job["serial"].as_str().unwrap_or(""));
     let id_ok = id.len() == 16 && id.chars().all(|c| c.is_ascii_hexdigit());
-    if !id_ok || !["scan", "screenshot"].contains(&kind) {
+    if !id_ok || !["scan", "screenshot", "learn"].contains(&kind) {
         log(sh, "warn", "Ignored a request this app does not support.");
         return;
     }
@@ -628,6 +754,25 @@ async fn run_job(app: &AppHandle, client: &reqwest::Client, base: &str, key: &Si
     if settings.remote_off {
         log(sh, "info", &format!("Refused a {kind} request for {}: remote requests are switched off here.", phone.model));
         let _ = signed_post(client, base, key, &settings.device_id, "/api/agent/result", result(false, "Remote requests are switched off on this laptop.", None)).await;
+        return;
+    }
+    if kind == "learn" {
+        if !settings.remote_posting {
+            log(sh, "info", &format!("Refused to learn {}: remote learning and posting is switched off here.", phone.model));
+            let _ = signed_post(client, base, key, &settings.device_id, "/api/agent/result", result(false, "Remote learning and posting is switched off on this laptop. Turn it on in the agent app’s Settings.", None)).await;
+            return;
+        }
+        log(sh, "info", &format!("Dashboard asked to learn {}: Instagram will open on the phone.", phone.model));
+        match learn_phone(app, sh, serial).await {
+            Ok(persona) => {
+                let _ = signed_post(client, base, key, &settings.device_id, "/api/agent/result", result(true, "Learned.", Some(persona))).await;
+                log(sh, "info", "Phone learned.");
+            }
+            Err(e) => {
+                log(sh, "warn", &format!("Learning failed: {e}"));
+                let _ = signed_post(client, base, key, &settings.device_id, "/api/agent/result", result(false, &format!("Learning failed. {e}"), None)).await;
+            }
+        }
         return;
     }
     log(sh, "info", &format!("Dashboard asked for a {kind} of {}.", phone.model));
@@ -1017,7 +1162,7 @@ fn main() {
             tauri::async_runtime::spawn(bridge_loop(handle, sh));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_status, get_logs, clear_logs, pair_device, forget_connection, list_phones, adb_keyboard_installed, install_adb_keyboard, set_remote, adb_status, install_platform_tools, pick_clips_folder, send_to_mac, check_update, install_update])
+        .invoke_handler(tauri::generate_handler![get_status, get_logs, clear_logs, pair_device, forget_connection, list_phones, set_remote_posting, adb_keyboard_installed, install_adb_keyboard, set_remote, adb_status, install_platform_tools, pick_clips_folder, send_to_mac, check_update, install_update])
         .run(tauri::generate_context!())
         .expect("error while running the agent");
 }
@@ -1125,7 +1270,7 @@ mod tests {
         let id = r.json::<serde_json::Value>().await.unwrap()["deviceId"].as_str().unwrap().to_string();
         std::fs::write(std::env::var("ID_FILE").unwrap(), &id).unwrap();
         let sh = Shared { bridge: Mutex::new(Bridge::default()), logs: Mutex::new(VecDeque::new()), log_file: Mutex::new(None), wake: tokio::sync::Notify::new() };
-        let settings = Settings { relay_url: relay.clone(), name: "t".into(), device_id: id.clone(), clips_root: root.to_string_lossy().into_owned(), remote_off: false };
+        let settings = Settings { relay_url: relay.clone(), name: "t".into(), device_id: id.clone(), clips_root: root.to_string_lossy().into_owned(), remote_off: false, remote_posting: false };
         let want = root.join("done/2026-12-28/style1/rust test.mp4");
         for _ in 0..60 {
             sync_transfers(&c, root.clone(), &sh, &settings, &key).await;

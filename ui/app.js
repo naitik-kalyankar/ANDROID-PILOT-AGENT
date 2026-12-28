@@ -42,6 +42,7 @@ async function loadStatus() {
   if (!formFilled) { $("relay").value = s.relay_url || DEFAULT_RELAY; $("name").value = s.name; formFilled = true }
   $("paired-note").hidden = !s.paired
   $("remote-ok").checked = s.remote_allowed
+  $("remote-post").checked = s.remote_posting
   text("paired-note", s.paired ? `Paired as device ${s.device_id}. Pair again only to replace this identity.` : "")
 }
 
@@ -158,3 +159,7 @@ async function addKeyboardRow(ul, p) {
   })
   li.append(" ", btn, " ", msg)
 }
+
+$("remote-post").addEventListener("change", async (e) => {
+  try { await invoke("set_remote_posting", { allowed: e.target.checked }) } catch (err) { text("settings-msg", String(err)); e.target.checked = !e.target.checked }
+})
