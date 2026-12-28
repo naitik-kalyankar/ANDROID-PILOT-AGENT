@@ -55,6 +55,7 @@ async function loadPhones() {
       const a = document.createElement("span"); a.textContent = `${p.model} · ${p.serial}`
       const b = document.createElement("span"); b.textContent = p.state === "device" ? "Ready" : p.state; b.className = "muted"
       li.append(a, b); ul.append(li)
+      if (p.state === "device") addKeyboardRow(ul, p)
     }
   } catch (e) { $("phones-empty").hidden = false; text("phones-empty", String(e)) }
 }
@@ -140,3 +141,20 @@ setInterval(() => { if (document.visibilityState === "visible") { loadStatus(); 
 $("remote-ok").addEventListener("change", async (e) => {
   try { await invoke("set_remote", { allowed: e.target.checked }) } catch (err) { text("settings-msg", String(err)); e.target.checked = !e.target.checked }
 })
+
+async function addKeyboardRow(ul, p) {
+  const li = document.createElement("li"); li.className = "muted"
+  const label = document.createElement("span"); label.textContent = "ADB Keyboard (for emoji and non-English captions): checking…"
+  li.append(label); ul.append(li)
+  try {
+    if (await invoke("adb_keyboard_installed", { serial: p.serial })) { label.textContent = "ADB Keyboard: installed"; return }
+  } catch (e) { label.textContent = "ADB Keyboard: " + String(e); return }
+  label.textContent = "ADB Keyboard: not installed"
+  const btn = document.createElement("button"); btn.textContent = "Install ADB Keyboard"
+  const msg = document.createElement("span"); msg.className = "msg"; msg.setAttribute("role", "status")
+  btn.addEventListener("click", async () => {
+    btn.disabled = true; msg.textContent = "Installing… look at the phone, it may ask you to allow it."
+    try { msg.textContent = await invoke("install_adb_keyboard", { serial: p.serial }); label.textContent = "ADB Keyboard: installed"; btn.remove() } catch (e) { msg.textContent = String(e); btn.disabled = false }
+  })
+  li.append(" ", btn, " ", msg)
+}

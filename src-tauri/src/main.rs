@@ -671,6 +671,71 @@ fn set_remote(app: AppHandle, sh: Sh, allowed: bool) -> Result<(), String> {
     Ok(())
 }
 
+// ---- ADB Keyboard -----------------------------------------------------------------------------------------------------------
+// Posting types captions through the open-source ADB Keyboard app (needed for emoji and non-English text). The person at THIS laptop
+// presses the button for one phone; the app downloads the official release, checks it against a fixed SHA-256 and installs it.
+const KEYBOARD_URL: &str = "https://github.com/senzhk/ADBKeyBoard/releases/download/v2.4-dev/keyboardservice-debug.apk";
+const KEYBOARD_SHA256: &str = "e0d0cf276b710cb34c46121f58720f5285a83ed410b0d45f57a0677b67dc2852";
+const KEYBOARD_PACKAGE: &str = "com.android.adbkeyboard";
+
+fn ready_phone(app: &AppHandle, serial: &str) -> Result<(), String> {
+    let ok = list_phones(app.clone())?.iter().any(|p| p.serial == serial && p.state == "device");
+    if ok { Ok(()) } else { Err("That phone is not connected and ready.".into()) }
+}
+
+#[tauri::command]
+async fn adb_keyboard_installed(app: AppHandle, serial: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ready_phone(&app, &serial)?;
+        Ok(adb_text(&app, &serial, &format!("pm list packages {KEYBOARD_PACKAGE}")).contains(KEYBOARD_PACKAGE))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn install_adb_keyboard(app: AppHandle, sh: Sh<'_>, serial: String) -> Result<String, String> {
+    let a = app.clone();
+    let s2 = serial.clone();
+    tauri::async_runtime::spawn_blocking(move || ready_phone(&a, &s2)).await.map_err(|e| e.to_string())??;
+    log(&sh, "info", "Downloading ADB Keyboard…");
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
+    let bytes = client.get(KEYBOARD_URL).send().await.and_then(|r| r.error_for_status()).map_err(|e| format!("Download failed: {e}"))?.bytes().await.map_err(|e| format!("Download failed: {e}"))?;
+    let digest: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if bytes.len() > 200_000 || digest != KEYBOARD_SHA256 {
+        log(&sh, "error", "The ADB Keyboard download did not match the expected checksum, so it was not installed.");
+        return Err("The download did not match the expected checksum, so nothing was installed.".into());
+    }
+    let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let apk = dir.join("ADBKeyboard.apk");
+    std::fs::write(&apk, &bytes).map_err(|e| e.to_string())?;
+    let phone = list_phones(app.clone()).ok().and_then(|l| l.into_iter().find(|p| p.serial == serial)).map(|p| p.model).unwrap_or_default();
+    log(&sh, "info", &format!("Installing ADB Keyboard on {phone}. Watch the phone: it may ask you to allow it."));
+    let a = app.clone();
+    let out = tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = adb_command(&a);
+        cmd.args(["-s", &serial, "install", "-r"]).arg(&apk);
+        let res = cmd.output();
+        let _ = std::fs::remove_file(&apk);
+        let text = res.as_ref().map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))).unwrap_or_default();
+        let installed = res.map(|o| o.status.success() && text.contains("Success")).unwrap_or(false);
+        if installed {
+            let _ = adb_run(&a, &["-s", &serial, "shell", &format!("ime enable {KEYBOARD_PACKAGE}/.AdbIME")]); // enabled only, never made the default
+        }
+        (installed, text)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if out.0 {
+        log(&sh, "info", "ADB Keyboard installed and enabled.");
+        return Ok("Installed. It is enabled but not your default keyboard.".into());
+    }
+    let why = if out.1.contains("USER_RESTRICTED") || out.1.contains("INSTALL_FAILED_USER") { "The phone blocked it. Turn on “Install via USB” (or “USB debugging (Security settings)”) in Developer options, then try again." } else if out.1.contains("unauthorized") { "The phone has not allowed this laptop. Accept the USB debugging prompt on the phone." } else { "The install did not finish. Look at the phone for a prompt, then try again." };
+    log(&sh, "warn", &format!("ADB Keyboard install failed: {}", out.1.lines().last().unwrap_or("").trim()));
+    Err(why.into())
+}
+
 #[derive(Serialize)]
 struct UpdateInfo {
     available: bool,
@@ -952,13 +1017,23 @@ fn main() {
             tauri::async_runtime::spawn(bridge_loop(handle, sh));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_status, get_logs, clear_logs, pair_device, forget_connection, list_phones, set_remote, adb_status, install_platform_tools, pick_clips_folder, send_to_mac, check_update, install_update])
+        .invoke_handler(tauri::generate_handler![get_status, get_logs, clear_logs, pair_device, forget_connection, list_phones, adb_keyboard_installed, install_adb_keyboard, set_remote, adb_status, install_platform_tools, pick_clips_folder, send_to_mac, check_update, install_update])
         .run(tauri::generate_context!())
         .expect("error while running the agent");
 }
 
 #[cfg(test)]
 mod tests {
+    /// Live check: the file at the pinned URL still has the pinned SHA-256 (otherwise the button would refuse to install).
+    #[tokio::test]
+    #[ignore]
+    async fn pinned_adb_keyboard_download_matches() {
+        let bytes = reqwest::get(KEYBOARD_URL).await.unwrap().bytes().await.unwrap();
+        let digest: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(digest, KEYBOARD_SHA256);
+        assert!(bytes.len() < 200_000);
+    }
+
     /// Live check against Google's real server: manifest, size, SHA-1, unzip, and that the unpacked adb runs.
     #[tokio::test]
     #[ignore]
