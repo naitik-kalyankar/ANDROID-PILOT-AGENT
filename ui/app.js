@@ -11,7 +11,7 @@ function show(tab) {
     $(t.getAttribute("aria-controls")).hidden = !on
   })
   if (tab.id === "t-logs") loadLogs()
-  if (tab.id === "t-status") loadPhones()
+  if (tab.id === "t-status") { loadTools(); loadPhones() }
 }
 tabs.forEach((t) => t.addEventListener("click", () => show(t)))
 tabs.forEach((t, i) => t.addEventListener("keydown", (e) => {
@@ -57,6 +57,17 @@ async function loadPhones() {
   } catch (e) { $("phones-empty").hidden = false; text("phones-empty", String(e)) }
 }
 $("refresh-phones").addEventListener("click", loadPhones)
+
+async function loadTools() {
+  const t = await invoke("adb_status")
+  text("tools-status", t.found ? `Installed · version ${t.version || "unknown"}${t.bundled ? " (kept by this app)" : " (found on this computer)"}` : "Not installed. Phones can’t be reached until it is.")
+  const b = $("install-tools"); b.hidden = false; b.textContent = t.found ? (t.bundled ? "Update" : "Install own copy") : "Install"
+}
+$("install-tools").addEventListener("click", async () => {
+  const b = $("install-tools"); b.disabled = true; text("tools-msg", "Downloading and checking Google’s platform-tools… this can take a minute.")
+  try { await invoke("install_platform_tools"); text("tools-msg", "Installed.") } catch (e) { text("tools-msg", String(e)) }
+  b.disabled = false; await loadTools(); await loadPhones()
+})
 
 async function loadLogs() {
   const lines = await invoke("get_logs")
@@ -121,5 +132,5 @@ $("send-mac").addEventListener("click", async () => {
   $("send-mac").disabled = false
 })
 
-loadStatus(); loadPhones()
+loadStatus(); loadTools(); loadPhones()
 setInterval(() => { if (document.visibilityState === "visible") { loadStatus(); if (!$("p-logs").hidden) loadLogs() } }, 3000)

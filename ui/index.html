@@ -38,6 +38,12 @@
         <p id="xfer-msg" class="msg" role="status" aria-live="polite"></p>
       </div>
       <div class="card">
+        <div class="row between"><strong>Android tools (adb)</strong><button id="install-tools" hidden>Install</button></div>
+        <p id="tools-status" class="muted">Checking…</p>
+        <p class="muted small">Needed to talk to the phone. Installing downloads Google’s official platform-tools into this app’s own folder (nothing else on this computer changes) and means you accept Google’s Android SDK terms (developer.android.com/studio/terms).</p>
+        <p id="tools-msg" class="msg" role="status" aria-live="polite"></p>
+      </div>
+      <div class="card">
         <div class="row between"><strong>Phones on this laptop</strong><button id="refresh-phones" class="ghost">Refresh</button></div>
         <ul id="phones" class="list"></ul>
         <p id="phones-empty" class="muted" hidden>No phone found. Plug one in with USB debugging on.</p>

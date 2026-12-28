@@ -294,7 +294,20 @@ struct Phone {
     state: String,
 }
 
-fn adb_path() -> String {
+/// Where the app keeps its own copy of Google's platform-tools (inside the app's data folder: no admin rights, removed with the app).
+fn tools_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_local_data_dir().ok().map(|d| d.join("platform-tools"))
+}
+
+fn bundled_adb(app: &AppHandle) -> Option<PathBuf> {
+    let p = tools_dir(app)?.join("platform-tools").join(if cfg!(windows) { "adb.exe" } else { "adb" });
+    p.is_file().then_some(p)
+}
+
+fn adb_path(app: &AppHandle) -> String {
+    if let Some(p) = bundled_adb(app) {
+        return p.to_string_lossy().into_owned();
+    }
     let mut candidates: Vec<PathBuf> = vec![];
     if cfg!(windows) {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -310,16 +323,167 @@ fn adb_path() -> String {
     candidates.into_iter().find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "adb".into())
 }
 
-#[tauri::command]
-fn list_phones() -> Result<Vec<Phone>, String> {
-    let mut cmd = std::process::Command::new(adb_path());
-    cmd.args(["devices", "-l"]);
+fn adb_command(app: &AppHandle) -> std::process::Command {
+    let cmd = std::process::Command::new(adb_path(app));
+    #[cfg(windows)]
+    let mut cmd = cmd;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // no console window
     }
-    let out = cmd.output().map_err(|_| "adb was not found. Install Android platform-tools.".to_string())?;
+    cmd
+}
+
+#[derive(Serialize)]
+struct AdbStatus {
+    found: bool,
+    bundled: bool,
+    version: String,
+    path: String,
+}
+
+#[tauri::command]
+fn adb_status(app: AppHandle) -> AdbStatus {
+    let bundled = bundled_adb(&app).is_some();
+    let path = adb_path(&app);
+    match adb_command(&app).arg("version").output() {
+        Ok(o) if o.status.success() => {
+            let text = String::from_utf8_lossy(&o.stdout).to_string();
+            let version = text.lines().find_map(|l| l.strip_prefix("Version ")).unwrap_or("").trim().to_string();
+            AdbStatus { found: true, bundled, version, path }
+        }
+        _ => AdbStatus { found: false, bundled: false, version: String::new(), path: String::new() },
+    }
+}
+
+const TOOLS_BASE: &str = "https://dl.google.com/android/repository/";
+
+fn xml_tag<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}");
+    let i = s.find(&open)?;
+    let rest = &s[i..];
+    let start = rest.find('>')? + 1;
+    let end = rest.find(&format!("</{tag}>"))?;
+    rest.get(start..end).map(str::trim)
+}
+
+/// (file name, sha1, size, version) of the newest STABLE platform-tools archive for this OS ("windows" or "macosx") in Google's repository list.
+fn pick_archive(xml: &str, host_os: &str) -> Option<(String, String, u64, String)> {
+    let mut best: Option<((u32, u32, u32), &str)> = None;
+    for pkg in xml.split("<remotePackage path=\"platform-tools\">").skip(1) {
+        let pkg = pkg.split("</remotePackage>").next()?;
+        if !pkg.contains("<channelRef ref=\"channel-0\"/>") {
+            continue; // channel-0 is the stable channel; the others are previews
+        }
+        let num = |t: &str| xml_tag(pkg, t).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let rev = (num("major"), num("minor"), num("micro"));
+        if best.map_or(true, |(b, _)| rev > b) {
+            best = Some((rev, pkg));
+        }
+    }
+    let ((major, minor, micro), pkg) = best?;
+    let marker = format!("<host-os>{host_os}</host-os>");
+    let archive = pkg.split("<archive>").skip(1).find(|a| a.contains(&marker))?;
+    let url = xml_tag(archive, "url")?.to_string();
+    let sha1 = xml_tag(archive, "checksum")?.to_lowercase();
+    let size = xml_tag(archive, "size")?.parse().ok()?;
+    if url.contains('/') || url.contains("..") || !url.ends_with(".zip") || sha1.len() != 40 || !sha1.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((url, sha1, size, format!("{major}.{minor}.{micro}")))
+}
+
+fn extract_zip(zip_path: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    let file = std::fs::File::open(zip_path).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let Some(rel) = entry.enclosed_name() else { return Err("The download contains an unsafe path, so it was not installed.".into()) };
+        let out = dest.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut f = std::fs::File::create(&out).map_err(|e| e.to_string())?;
+        std::io::copy(&mut entry, &mut f).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode & 0o755 | 0o600));
+        }
+    }
+    Ok(())
+}
+
+/// Downloads Google's official platform-tools (adb) into the app's own data folder after checking the SHA-1 Google publishes for it.
+#[tauri::command]
+async fn install_platform_tools(app: AppHandle, sh: Sh<'_>) -> Result<AdbStatus, String> {
+    let host_os = if cfg!(windows) { "windows" } else { "macosx" };
+    let dir = tools_dir(&app).ok_or("No app data folder.")?;
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(600)).build().map_err(|e| e.to_string())?;
+    log(&sh, "info", "Looking up the latest Android platform-tools…");
+    let xml = client.get(format!("{TOOLS_BASE}repository2-3.xml")).send().await.and_then(|r| r.error_for_status()).map_err(|e| format!("Could not reach Google's download server: {e}"))?
+        .text().await.map_err(|e| e.to_string())?;
+    let (file, sha1_hex, size, version) = pick_archive(&xml, host_os).ok_or("Google's list had no platform-tools for this computer.")?;
+    log(&sh, "info", &format!("Downloading platform-tools {version} ({} MB)…", size / 1_000_000));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let part = dir.join("download.zip.part");
+    let mut resp = client.get(format!("{TOOLS_BASE}{file}")).send().await.and_then(|r| r.error_for_status()).map_err(|e| format!("Download failed: {e}"))?;
+    let mut out = tokio::fs::File::create(&part).await.map_err(|e| e.to_string())?;
+    let mut hasher = sha1::Sha1::new();
+    let mut got: u64 = 0;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("Download failed: {e}"))? {
+        got += chunk.len() as u64;
+        if got > size + 1_000_000 {
+            let _ = std::fs::remove_file(&part);
+            return Err("The download was larger than Google's list says, so it was stopped.".into());
+        }
+        sha1::Digest::update(&mut hasher, &chunk);
+        out.write_all(&chunk).await.map_err(|e| e.to_string())?;
+    }
+    out.flush().await.map_err(|e| e.to_string())?;
+    drop(out);
+    let digest: String = sha1::Digest::finalize(hasher).iter().map(|b| format!("{b:02x}")).collect();
+    if got != size || digest != sha1_hex {
+        let _ = std::fs::remove_file(&part);
+        log(&sh, "error", "The platform-tools download did not match Google's checksum, so it was not installed.");
+        return Err("The download did not match Google's checksum, so nothing was installed. Try again.".into());
+    }
+    log(&sh, "info", "Download verified. Installing…");
+    let staging = dir.join("staging");
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let unpacked = extract_zip(&part, &staging);
+    let _ = std::fs::remove_file(&part);
+    if let Err(e) = unpacked {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    let fresh = staging.join("platform-tools");
+    if !fresh.join(if cfg!(windows) { "adb.exe" } else { "adb" }).is_file() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err("The download did not contain adb.".into());
+    }
+    let current = dir.join("platform-tools");
+    if current.exists() {
+        let _ = adb_command(&app).arg("kill-server").output(); // release the old files first
+        std::fs::remove_dir_all(&current).map_err(|e| format!("Could not replace the old copy: {e}"))?;
+    }
+    std::fs::rename(&fresh, &current).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(&staging);
+    log(&sh, "info", &format!("Platform-tools {version} installed in the app's own folder."));
+    Ok(adb_status(app))
+}
+
+#[tauri::command]
+fn list_phones(app: AppHandle) -> Result<Vec<Phone>, String> {
+    let mut cmd = adb_command(&app);
+    cmd.args(["devices", "-l"]);
+    let out = cmd.output().map_err(|_| "adb was not found. Use “Install” in the Android tools card.".to_string())?;
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .skip(1)
@@ -615,13 +779,57 @@ fn main() {
             tauri::async_runtime::spawn(bridge_loop(handle, sh));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_status, get_logs, clear_logs, pair_device, forget_connection, list_phones, pick_clips_folder, send_to_mac, check_update, install_update])
+        .invoke_handler(tauri::generate_handler![get_status, get_logs, clear_logs, pair_device, forget_connection, list_phones, adb_status, install_platform_tools, pick_clips_folder, send_to_mac, check_update, install_update])
         .run(tauri::generate_context!())
         .expect("error while running the agent");
 }
 
 #[cfg(test)]
 mod tests {
+    /// Live check against Google's real server: manifest, size, SHA-1, unzip, and that the unpacked adb runs.
+    #[tokio::test]
+    #[ignore]
+    async fn real_platform_tools_download_verifies_and_unpacks() {
+        let xml = reqwest::get(format!("{TOOLS_BASE}repository2-3.xml")).await.unwrap().text().await.unwrap();
+        let os = if cfg!(windows) { "windows" } else { "macosx" };
+        let (file, sha1_hex, size, _) = pick_archive(&xml, os).unwrap();
+        let bytes = reqwest::get(format!("{TOOLS_BASE}{file}")).await.unwrap().bytes().await.unwrap();
+        assert_eq!(bytes.len() as u64, size);
+        let digest: String = sha1::Digest::finalize(<sha1::Sha1 as sha1::Digest>::new_with_prefix(&bytes)).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(digest, sha1_hex);
+        let dir = std::env::temp_dir().join(format!("pt-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("p.zip");
+        std::fs::write(&zip, &bytes).unwrap();
+        extract_zip(&zip, &dir.join("out")).unwrap();
+        let adb = dir.join("out/platform-tools").join(if cfg!(windows) { "adb.exe" } else { "adb" });
+        let o = std::process::Command::new(&adb).arg("version").output().unwrap();
+        println!("{}", String::from_utf8_lossy(&o.stdout));
+        assert!(o.status.success());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn picks_stable_platform_tools() {
+        let xml = r#"<remotePackage path="platform-tools"><revision><major>37</major><minor>0</minor><micro>4</micro></revision><channelRef ref="channel-2"/><archives>
+<archive><complete><size>1</size><checksum type="sha1">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</checksum><url>platform-tools_r37.0.4-win.zip</url></complete><host-os>windows</host-os></archive></archives></remotePackage>
+<remotePackage path="platform-tools"><revision><major>37</major><minor>0</minor><micro>3</micro></revision><channelRef ref="channel-0"/><archives>
+<archive><complete><size>16</size><checksum type="sha1">d3a7b6bec229a1f6d4a820ca5b22eefbafdeb08f</checksum><url>platform-tools_r37.0.3-darwin.zip</url></complete><host-os>macosx</host-os></archive>
+<archive><complete><size>8</size><checksum type="sha1">1f41bf0a29e264e62226a9800c7e5b7c0f2b39e8</checksum><url>platform-tools_r37.0.3-win.zip</url></complete><host-os>windows</host-os></archive></archives></remotePackage>"#;
+        let (url, sha, size, ver) = pick_archive(xml, "windows").unwrap();
+        assert_eq!((url.as_str(), size, ver.as_str()), ("platform-tools_r37.0.3-win.zip", 8, "37.0.3"));
+        assert_eq!(sha.len(), 40);
+        assert!(pick_archive(xml, "macosx").unwrap().0.ends_with("darwin.zip"));
+        assert!(pick_archive(xml, "linux").is_none());
+    }
+
+    #[test]
+    fn refuses_odd_archive_names() {
+        let xml = r#"<remotePackage path="platform-tools"><revision><major>1</major></revision><channelRef ref="channel-0"/><archives>
+<archive><complete><size>1</size><checksum type="sha1">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</checksum><url>../evil.zip</url></complete><host-os>windows</host-os></archive></archives></remotePackage>"#;
+        assert!(pick_archive(xml, "windows").is_none());
+    }
+
     use super::*;
 
     #[test]
