@@ -108,8 +108,53 @@ def save(persona):
     return p
 
 
+def launcher_for(serial, user):
+    """The activity that opens Instagram for that Android user, the way the poster finds it (an explicit saved name can pop up a chooser on some phones)."""
+    out = adb(serial, "shell", "cmd", "package", "resolve-activity", "--user", str(user), "--brief",
+              "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", PACKAGE).strip().splitlines()
+    return out[-1].strip() if out and "/" in out[-1] else f"{PACKAGE}/com.instagram.mainactivity.LauncherActivity"
+
+
+def open_instagram(serial, prof):
+    """Start that profile's Instagram and return what is on screen. This phone asks "Complete action using" for the original app: pick the
+    app by its label, exactly like the poster does ("Instagram" = original, anything ending in "·Instagram" = the clone)."""
+    sh(serial, f"am force-stop --user {prof['user']} {PACKAGE}")
+    time.sleep(1.5)
+    sh(serial, f"am start --user {prof['user']} -n {launcher_for(serial, prof['user'])}")
+    time.sleep(7)
+    els = dump_ui(serial)
+    if any(e["text"] == "Complete action using" for e in els):
+        want = (lambda t: t == "Instagram") if prof.get("kind") != "clone" else (lambda t: t != "Instagram" and t.endswith("Instagram"))
+        hit = next((e for e in els if e["rid"].endswith("text1") and want(e["text"].strip())), None)
+        if hit:
+            x0, y0, x1, y1 = hit["box"]
+            sh(serial, f"input tap {(x0 + x1) // 2} {(y0 + y1) // 2}")
+            time.sleep(7)
+            els = dump_ui(serial)
+    return els
+
+
+def open_own_profile(serial, prof):
+    """Open that Instagram's own profile page directly (the home feed plays video, which makes the screen unreadable). Returns the screen elements."""
+    sh(serial, f"am force-stop --user {prof['user']} {PACKAGE}")
+    time.sleep(1.5)
+    sh(serial, f"am start --user {prof['user']} -a android.intent.action.VIEW -d instagram://profile -p {PACKAGE}")
+    time.sleep(7)
+    els = dump_ui(serial)
+    if any(e["text"] == "Complete action using" for e in els):
+        want = (lambda t: t == "Instagram") if prof.get("kind") != "clone" else (lambda t: t != "Instagram" and t.endswith("Instagram"))
+        hit = next((e for e in els if e["rid"].endswith("text1") and want(e["text"].strip())), None)
+        if hit:
+            x0, y0, x1, y1 = hit["box"]
+            sh(serial, f"input tap {(x0 + x1) // 2} {(y0 + y1) // 2}")
+            time.sleep(6)
+            els = dump_ui(serial)
+    return els
+
+
 def dump_ui(serial):
     """Elements on screen, or [] when nothing can be read (a playing video blocks uiautomator)."""
+    sh(serial, "rm -f /sdcard/persona_ui.xml")  # a failed dump must not leave the previous screen's file behind
     sh(serial, "uiautomator dump /sdcard/persona_ui.xml", timeout=30)
     xml = adb(serial, "exec-out", "cat", "/sdcard/persona_ui.xml")
     try:
@@ -153,11 +198,7 @@ def learn(serial, persona):
         sys.exit("Could not read the screen size; is the phone awake and connected?")
     for pid, prof in persona["profiles"].items():
         print(f"Profile {pid} ({prof['kind']}, Android user {prof['user']}): opening Instagram…")
-        sh(serial, f"am force-stop --user {prof['user']} {PACKAGE}")
-        time.sleep(1.5)
-        sh(serial, f"am start --user {prof['user']} -n {prof['launcher']}" if prof["launcher"] else f"monkey --user {prof['user']} -p {PACKAGE} 1")
-        time.sleep(7)
-        els = dump_ui(serial)
+        els = open_instagram(serial, prof)
         if not els:
             print("  The screen could not be read (a video may be playing). Skipped; run --learn again on a quiet screen.")
             continue
@@ -201,19 +242,7 @@ def check(serial, persona, pid):
     if not prof:
         sys.exit(f"Profile {pid} was not found on this phone. Use Learn this phone first.")
     w, h = persona["screen"]["width"], persona["screen"]["height"]
-    sh(serial, f"am force-stop --user {prof['user']} {PACKAGE}")
-    time.sleep(1.5)
-    sh(serial, f"am start --user {prof['user']} -n {prof['launcher']}" if prof["launcher"] else f"monkey --user {prof['user']} -p {PACKAGE} 1")
-    time.sleep(7)
-    els = dump_ui(serial)
-    tab = next((e for e in els if (e["desc"] or e["text"]).strip().startswith("Profile") and e["rid"].endswith("tab")), None) or next((e for e in els if (e["desc"] or e["text"]).strip() == "Profile"), None)
-    if not els or not tab:
-        sh(serial, "input keyevent KEYCODE_HOME")
-        sys.exit("Could not read the Instagram screen (a video may be playing). Nothing was changed; try again.")
-    x0, y0, x1, y1 = tab["box"]
-    sh(serial, f"input tap {(x0 + x1) // 2} {(y0 + y1) // 2}")
-    time.sleep(3.5)
-    pe = dump_ui(serial)
+    pe = open_own_profile(serial, prof)
     acct = next((e["text"] for e in pe if e["rid"].endswith("action_bar_title") and e["text"]), "")
     pic = next((e["box"] for e in pe if e["rid"].endswith("row_profile_header_imageview")), None)
     finger = pfp_fingerprint(serial, pic, w, h) if pic else ""
