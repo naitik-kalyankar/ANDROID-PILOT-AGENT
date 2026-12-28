@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Android Pilot Agent</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <h1>Android Pilot Agent</h1>
+    <span id="badge" class="badge" role="status" aria-live="polite">Starting…</span>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="Sections">
+    <button role="tab" aria-selected="true" aria-controls="p-status" id="t-status">Status</button>
+    <button role="tab" aria-selected="false" aria-controls="p-logs" id="t-logs">Logs</button>
+    <button role="tab" aria-selected="false" aria-controls="p-settings" id="t-settings">Settings</button>
+    <button role="tab" aria-selected="false" aria-controls="p-about" id="t-about">About</button>
+  </nav>
+
+  <main>
+    <section id="p-status" role="tabpanel" aria-labelledby="t-status">
+      <div class="card">
+        <div class="row"><span class="dot" id="dot" aria-hidden="true"></span><strong id="bridge-title">Bridge</strong></div>
+        <p id="bridge-detail" class="muted"></p>
+        <dl class="facts">
+          <dt>Relay</dt><dd id="f-relay">–</dd>
+          <dt>This laptop</dt><dd id="f-name">–</dd>
+          <dt>Last connected</dt><dd id="f-last">–</dd>
+        </dl>
+      </div>
+      <div class="card">
+        <div class="row between"><strong>Phones on this laptop</strong><button id="refresh-phones" class="ghost">Refresh</button></div>
+        <ul id="phones" class="list"></ul>
+        <p id="phones-empty" class="muted" hidden>No phone found. Plug one in with USB debugging on.</p>
+      </div>
+    </section>
+
+    <section id="p-logs" role="tabpanel" aria-labelledby="t-logs" hidden>
+      <div class="row between">
+        <label class="check"><input type="checkbox" id="follow" checked> Follow newest</label>
+        <div class="row"><button id="copy-logs" class="ghost">Copy</button><button id="clear-logs" class="ghost">Clear</button></div>
+      </div>
+      <ol id="log" class="log" aria-label="Agent log" tabindex="0"></ol>
+    </section>
+
+    <section id="p-settings" role="tabpanel" aria-labelledby="t-settings" hidden>
+      <form id="settings" class="card" autocomplete="off">
+        <p id="paired-note" class="muted" hidden></p>
+        <label for="relay">Relay address</label>
+        <input id="relay" type="url" placeholder="https://your-dashboard.example" required>
+        <p class="help">Must start with https://. This laptop only ever calls out to it. Nothing connects in.</p>
+        <label for="name">Name of this laptop</label>
+        <input id="name" type="text" maxlength="40" placeholder="Office laptop">
+        <label for="code">Pairing code</label>
+        <input id="code" type="text" maxlength="12" autocapitalize="characters" spellcheck="false" placeholder="ABCDE-23456" required>
+        <p class="help">On your dashboard choose “Add a laptop” to get a one-time code. It works once and expires in 10 minutes. This laptop makes its own secret key; only the public half is sent.</p>
+        <div class="row">
+          <button type="submit" id="pair" class="primary">Pair this laptop</button>
+          <button type="button" id="forget" class="danger">Forget connection</button>
+        </div>
+        <p id="settings-msg" class="msg" role="status" aria-live="polite"></p>
+      </form>
+    </section>
+
+    <section id="p-about" role="tabpanel" aria-labelledby="t-about" hidden>
+      <div class="card">
+        <dl class="facts">
+          <dt>Version</dt><dd id="a-version">–</dd>
+          <dt>System</dt><dd id="a-os">–</dd>
+        </dl>
+        <div class="row">
+          <button id="check" class="primary">Check for updates</button>
+          <button id="install" hidden>Download and install</button>
+        </div>
+        <p id="update-msg" class="msg" role="status" aria-live="polite"></p>
+        <pre id="notes" class="notes" hidden></pre>
+      </div>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

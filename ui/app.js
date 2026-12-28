@@ -1,0 +1,115 @@
+const { invoke } = window.__TAURI__.core
+const $ = (id) => document.getElementById(id)
+const text = (id, v) => { $(id).textContent = v }
+const LABEL = { connected: "Connected", connecting: "Connecting…", error: "Not connected", not_configured: "Not set up" }
+
+const tabs = [...document.querySelectorAll("[role=tab]")]
+function show(tab) {
+  tabs.forEach((t) => {
+    const on = t === tab
+    t.setAttribute("aria-selected", String(on))
+    $(t.getAttribute("aria-controls")).hidden = !on
+  })
+  if (tab.id === "t-logs") loadLogs()
+  if (tab.id === "t-status") loadPhones()
+}
+tabs.forEach((t) => t.addEventListener("click", () => show(t)))
+tabs.forEach((t, i) => t.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+    const next = tabs[(i + (e.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length]
+    next.focus(); show(next)
+  }
+}))
+
+const ago = (ts) => {
+  if (!ts) return "never"
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - ts))
+  return s < 60 ? "just now" : s < 3600 ? `${Math.floor(s / 60)} min ago` : new Date(ts * 1000).toLocaleString()
+}
+
+let formFilled = false
+async function loadStatus() {
+  const s = await invoke("get_status")
+  const b = s.bridge
+  $("badge").dataset.s = b.state; text("badge", LABEL[b.state] ?? b.state)
+  $("dot").dataset.s = b.state
+  text("bridge-title", `Bridge: ${LABEL[b.state] ?? b.state}`)
+  text("bridge-detail", b.detail || (b.state === "connected" ? "The relay can reach this laptop and its phones." : ""))
+  text("f-relay", s.relay_url || "–"); text("f-name", s.name || "–"); text("f-last", ago(b.last_ok))
+  text("a-version", s.version); text("a-os", s.os === "macos" ? "macOS" : s.os === "windows" ? "Windows" : s.os)
+  if (!formFilled) { $("relay").value = s.relay_url; $("name").value = s.name; formFilled = true }
+  $("paired-note").hidden = !s.paired
+  text("paired-note", s.paired ? `Paired as device ${s.device_id}. Pair again only to replace this identity.` : "")
+}
+
+async function loadPhones() {
+  const ul = $("phones"); ul.replaceChildren()
+  try {
+    const phones = await invoke("list_phones")
+    $("phones-empty").hidden = phones.length > 0
+    for (const p of phones) {
+      const li = document.createElement("li")
+      const a = document.createElement("span"); a.textContent = `${p.model} · ${p.serial}`
+      const b = document.createElement("span"); b.textContent = p.state === "device" ? "Ready" : p.state; b.className = "muted"
+      li.append(a, b); ul.append(li)
+    }
+  } catch (e) { $("phones-empty").hidden = false; text("phones-empty", String(e)) }
+}
+$("refresh-phones").addEventListener("click", loadPhones)
+
+async function loadLogs() {
+  const lines = await invoke("get_logs")
+  const ol = $("log")
+  ol.replaceChildren(...lines.map((l) => {
+    const li = document.createElement("li")
+    const t = document.createElement("time"); t.textContent = new Date(l.ts * 1000).toLocaleTimeString()
+    const m = document.createElement("span"); m.textContent = l.msg; m.className = l.level
+    li.append(t, m); return li
+  }))
+  if ($("follow").checked) ol.scrollTop = ol.scrollHeight
+}
+$("clear-logs").addEventListener("click", async () => { await invoke("clear_logs"); loadLogs() })
+$("copy-logs").addEventListener("click", async () => {
+  const lines = await invoke("get_logs")
+  try { await navigator.clipboard.writeText(lines.map((l) => `${new Date(l.ts * 1000).toISOString()} ${l.msg}`).join("\n")) } catch {}
+})
+
+function msg(id, kind, t) { const el = $(id); el.className = `msg ${kind}`; el.textContent = t }
+
+$("settings").addEventListener("submit", async (e) => {
+  e.preventDefault()
+  $("pair").disabled = true; msg("settings-msg", "", "Pairing…")
+  try {
+    await invoke("pair_device", { relayUrl: $("relay").value, name: $("name").value, code: $("code").value })
+    $("code").value = ""
+    msg("settings-msg", "ok", "Paired. Connecting…")
+    formFilled = false; loadStatus()
+  } catch (err) { msg("settings-msg", "bad", String(err)) }
+  $("pair").disabled = false
+})
+$("forget").addEventListener("click", async () => {
+  if (!confirm("Forget this connection? The key is removed from this laptop. Also remove the laptop on the dashboard.")) return
+  await invoke("forget_connection")
+  $("relay").value = ""; $("name").value = ""; $("code").value = ""
+  msg("settings-msg", "ok", "Connection forgotten."); loadStatus()
+})
+
+$("check").addEventListener("click", async () => {
+  $("check").disabled = true; msg("update-msg", "", "Checking…"); $("install").hidden = true; $("notes").hidden = true
+  try {
+    const u = await invoke("check_update")
+    if (u.available) {
+      msg("update-msg", "ok", `Version ${u.version} is available.`)
+      $("install").hidden = false; $("install").className = "primary"
+      if (u.notes) { $("notes").textContent = u.notes; $("notes").hidden = false }
+    } else msg("update-msg", "ok", "You have the latest version.")
+  } catch (err) { msg("update-msg", "bad", String(err)) }
+  $("check").disabled = false
+})
+$("install").addEventListener("click", async () => {
+  $("install").disabled = true; msg("update-msg", "", "Downloading… the app restarts when it is done.")
+  try { await invoke("install_update") } catch (err) { msg("update-msg", "bad", String(err)); $("install").disabled = false }
+})
+
+loadStatus(); loadPhones()
+setInterval(() => { if (document.visibilityState === "visible") { loadStatus(); if (!$("p-logs").hidden) loadLogs() } }, 3000)
