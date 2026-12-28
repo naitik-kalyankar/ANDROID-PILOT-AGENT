@@ -15,7 +15,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, State};
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_updater::UpdaterExt;
+use tokio::io::AsyncWriteExt;
 
 const KEYRING_SERVICE: &str = "com.androidpilot.agent";
 const KEYRING_USER: &str = "device-key";
@@ -35,6 +37,8 @@ struct Settings {
     name: String,
     #[serde(default)]
     device_id: String,
+    #[serde(default)]
+    clips_root: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -147,6 +151,7 @@ async fn bridge_loop(app: AppHandle, sh: Arc<Shared>) {
                     Ok(r) if r.status().is_success() => {
                         fails = 0;
                         set_bridge(&sh, "connected", "", true);
+                        sync_transfers(&client, clips_root(&app, &settings), &sh, &settings, &key).await;
                         15
                     }
                     Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => {
@@ -193,12 +198,14 @@ struct Status {
     name: String,
     paired: bool,
     device_id: String,
+    clips_root: String,
 }
 
 #[tauri::command]
 fn get_status(app: AppHandle, sh: Sh) -> Status {
     let s = load_settings(&app);
     let bridge = sh.bridge.lock().unwrap().clone();
+    let root = clips_root(&app, &s).to_string_lossy().into_owned();
     Status {
         version: env!("CARGO_PKG_VERSION").into(),
         os: std::env::consts::OS.into(),
@@ -206,7 +213,8 @@ fn get_status(app: AppHandle, sh: Sh) -> Status {
         relay_url: s.relay_url,
         name: s.name,
         paired: !s.device_id.is_empty() && load_key().is_some(),
-        device_id: s.device_id,
+        device_id: s.device_id.clone(),
+        clips_root: root,
     }
 }
 
@@ -260,7 +268,7 @@ async fn pair_device(app: AppHandle, sh: Sh<'_>, relay_url: String, name: String
     key_entry()?.set_password(&B64.encode(key.to_bytes())).map_err(|e| format!("Could not store the key in the system keychain: {e}"))?;
     let path = settings_path(&app).ok_or("No settings folder")?;
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    std::fs::write(&path, serde_json::to_string_pretty(&Settings { relay_url: url, name, device_id: device_id.clone() }).unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&path, serde_json::to_string_pretty(&Settings { relay_url: url, name, device_id: device_id.clone(), clips_root: load_settings(&app).clips_root }).unwrap()).map_err(|e| e.to_string())?;
     log(&sh, "info", &format!("Paired as device {device_id}. The private key stays in the system keychain."));
     sh.wake.notify_one();
     Ok(())
@@ -365,9 +373,227 @@ async fn install_update(app: AppHandle, sh: Sh<'_>) -> Result<(), String> {
     app.restart()
 }
 
+
+// ---- Clip transfer -------------------------------------------------------------------------------------------------------
+// Clips arrive in the same folder layout as on the Mac, under one clips folder. The agent only ever ADDS files: it never
+// overwrites (a name that exists gets " (2)") and never deletes anything on this laptop.
+
+const MAX_FILE: u64 = 2 * 1024 * 1024 * 1024;
+const EXTS: [&str; 11] = ["mp4", "mov", "m4v", "jpg", "jpeg", "png", "heic", "webp", "mp3", "m4a", "txt"];
+const RESERVED: [&str; 8] = ["con", "prn", "aux", "nul", "com1", "com2", "lpt1", "lpt2"]; // Windows device names
+
+fn default_root(app: &AppHandle) -> PathBuf {
+    app.path().video_dir().or_else(|_| app.path().home_dir()).unwrap_or_else(|_| PathBuf::from(".")).join("kick-batch")
+}
+
+fn clips_root(app: &AppHandle, s: &Settings) -> PathBuf {
+    if s.clips_root.is_empty() { default_root(app) } else { PathBuf::from(&s.clips_root) }
+}
+
+/// The same rules the relay and the Mac apply: relative, at most 6 parts, nothing hidden or dotted, a known file type.
+fn clean_path(p: &str) -> Option<Vec<String>> {
+    if p.is_empty() || p.len() > 300 || p.starts_with('/') || p.contains('\\') || p.contains('\0') {
+        return None;
+    }
+    let parts: Vec<&str> = p.split('/').collect();
+    if parts.len() > 6 {
+        return None;
+    }
+    for part in &parts {
+        let ok_chars = part.chars().all(|c| c.is_alphanumeric() || " ._()+-@,".contains(c));
+        let stem = part.split('.').next().unwrap_or("").to_lowercase();
+        if part.is_empty() || *part == "." || *part == ".." || part.chars().count() > 120 || part.starts_with('.') || !ok_chars || part.ends_with(' ') || RESERVED.contains(&stem.as_str()) {
+            return None;
+        }
+    }
+    let ext = parts.last()?.rsplit('.').next()?.to_lowercase();
+    if EXTS.contains(&ext.as_str()) { Some(parts.iter().map(|s| s.to_string()).collect()) } else { None }
+}
+
+fn free_name(dest: PathBuf) -> PathBuf {
+    if !dest.exists() {
+        return dest;
+    }
+    let stem = dest.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = dest.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    for n in 2..1000 {
+        let cand = dest.with_file_name(format!("{stem} ({n}){ext}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    dest.with_file_name(format!("{stem} ({}){ext}", now()))
+}
+
+/// Only the relay's signed links to its own storage host are ever fetched or written to.
+fn storage_ok(url: &str) -> bool {
+    url.strip_prefix("https://")
+        .and_then(|r| r.split('/').next())
+        .map(|h| h.len() == 57 && h.ends_with(".r2.cloudflarestorage.com") && h[..32].chars().all(|c| c.is_ascii_hexdigit()))
+        .unwrap_or(false)
+}
+
+async fn signed_post(client: &reqwest::Client, base: &str, key: &SigningKey, device_id: &str, path: &str, body: String) -> Result<reqwest::Response, reqwest::Error> {
+    let mut req = client.post(format!("{base}{path}")).header("content-type", "application/json");
+    for (k, v) in sign(key, device_id, "POST", path, body.as_bytes()) {
+        req = req.header(k, v);
+    }
+    req.body(body).send().await
+}
+
+/// Downloads what was sent to this laptop, then confirms each file so the relay can delete its temporary copy.
+async fn sync_transfers(client: &reqwest::Client, root: PathBuf, sh: &Shared, settings: &Settings, key: &SigningKey) {
+    let base = settings.relay_url.trim_end_matches('/').to_string();
+    let mut req = client.get(format!("{base}/api/transfer/pending"));
+    for (k, v) in sign(key, &settings.device_id, "GET", "/api/transfer/pending", b"") {
+        req = req.header(k, v);
+    }
+    let Ok(res) = req.send().await else { return };
+    if !res.status().is_success() {
+        return;
+    }
+    let Ok(body) = res.json::<serde_json::Value>().await else { return };
+    for f in body["files"].as_array().cloned().unwrap_or_default() {
+        let (id, path, size, url) = (f["id"].as_str().unwrap_or(""), f["path"].as_str().unwrap_or(""), f["size"].as_u64().unwrap_or(0), f["getUrl"].as_str().unwrap_or(""));
+        let Some(parts) = clean_path(path) else { log(sh, "warn", "Skipped a file with an unsafe name."); continue };
+        if id.len() != 20 || !id.chars().all(|c| c.is_ascii_hexdigit()) || size == 0 || size > MAX_FILE || !storage_ok(url) {
+            log(sh, "warn", "Skipped a transfer with unexpected details.");
+            continue;
+        }
+        let mut dest = root.clone();
+        for p in &parts {
+            dest.push(p);
+        }
+        let dir = dest.parent().unwrap().to_path_buf();
+        if std::fs::create_dir_all(&dir).is_err() {
+            log(sh, "warn", "Could not create the clips folder.");
+            continue;
+        }
+        // Follow links: the real folder must still be inside the real clips folder.
+        match (std::fs::canonicalize(&dir), std::fs::canonicalize(&root)) {
+            (Ok(d), Ok(r)) if d.starts_with(&r) => {}
+            _ => { log(sh, "warn", "Skipped: the folder would leave the clips folder."); continue }
+        }
+        let dest = free_name(dest);
+        let part = dir.join(format!(".{}.part", dest.file_name().unwrap().to_string_lossy()));
+        log(sh, "info", &format!("Receiving {path}…"));
+        let result: Result<(), String> = async {
+            let mut resp = client.get(url).send().await.map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("HTTP {}", resp.status().as_u16()));
+            }
+            let mut out = tokio::fs::File::create(&part).await.map_err(|e| e.to_string())?;
+            let mut n: u64 = 0;
+            while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+                n += chunk.len() as u64;
+                if n > size {
+                    return Err("larger than announced".into());
+                }
+                out.write_all(&chunk).await.map_err(|e| e.to_string())?;
+            }
+            out.flush().await.map_err(|e| e.to_string())?;
+            if n != size {
+                return Err("size differs".into());
+            }
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) if std::fs::rename(&part, &dest).is_ok() => {
+                let _ = signed_post(client, &base, key, &settings.device_id, "/api/transfer/ack", serde_json::json!({ "id": id }).to_string()).await;
+                log(sh, "info", &format!("Received {}.", dest.strip_prefix(&root).unwrap_or(&dest).to_string_lossy()));
+            }
+            other => {
+                let _ = std::fs::remove_file(&part);
+                log(sh, "warn", &format!("Download failed ({}). Will retry.", other.err().unwrap_or_else(|| "could not save".into())));
+            }
+        }
+    }
+}
+
+/// Uploads one file through the relay's signed link and asks the relay to check it arrived intact.
+async fn upload_file(client: &reqwest::Client, base: &str, key: &SigningKey, device_id: &str, file: &std::path::Path, rel: &str, size: u64, to: &[&str]) -> Result<(), String> {
+    let made = match signed_post(client, base, key, device_id, "/api/transfer/create", serde_json::json!({ "path": rel, "size": size, "to": to }).to_string()).await {
+        Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.map_err(|_| "bad answer".to_string())?,
+        Ok(r) => return Err(format!("the relay refused it, HTTP {}", r.status().as_u16())),
+        Err(_) => return Err("could not reach the relay".into()),
+    };
+    let (id, put) = (made["id"].as_str().unwrap_or("").to_string(), made["putUrl"].as_str().unwrap_or("").to_string());
+    if !storage_ok(&put) {
+        return Err("unexpected storage link".into());
+    }
+    let handle = tokio::fs::File::open(file).await.map_err(|_| "could not open the file".to_string())?;
+    let up = client.put(&put).header("content-length", size).body(reqwest::Body::from(handle)).send().await;
+    if !matches!(&up, Ok(r) if r.status().is_success()) {
+        return Err("the upload failed".into());
+    }
+    match signed_post(client, base, key, device_id, "/api/transfer/complete", serde_json::json!({ "id": id }).to_string()).await {
+        Ok(r) if r.status().is_success() => Ok(()),
+        _ => Err("the relay did not confirm it".into()),
+    }
+}
+
+#[tauri::command]
+async fn pick_clips_folder(app: AppHandle, sh: Sh<'_>) -> Result<String, String> {
+    let picked = tauri::async_runtime::spawn_blocking({
+        let app = app.clone();
+        move || app.dialog().file().blocking_pick_folder()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(folder) = picked.and_then(|p| p.into_path().ok()) else { return Err("cancelled".into()) };
+    let mut s = load_settings(&app);
+    s.clips_root = folder.to_string_lossy().into_owned();
+    let path = settings_path(&app).ok_or("No settings folder")?;
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&path, serde_json::to_string_pretty(&s).unwrap()).map_err(|e| e.to_string())?;
+    log(&sh, "info", &format!("Clips folder set to {}.", s.clips_root));
+    Ok(s.clips_root)
+}
+
+/// Lets the owner pick files on this laptop and sends copies to the Mac. They land under from-laptop/ in its clips folder.
+#[tauri::command]
+async fn send_to_mac(app: AppHandle, sh: Sh<'_>) -> Result<String, String> {
+    let settings = load_settings(&app);
+    let key = load_key().ok_or("This laptop is not paired yet.")?;
+    if settings.device_id.is_empty() {
+        return Err("This laptop is not paired yet.".into());
+    }
+    let picked = tauri::async_runtime::spawn_blocking({
+        let app = app.clone();
+        move || app.dialog().file().add_filter("Clips", &EXTS).blocking_pick_files()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let files: Vec<PathBuf> = picked.unwrap_or_default().into_iter().filter_map(|p| p.into_path().ok()).collect();
+    if files.is_empty() {
+        return Err("cancelled".into());
+    }
+    let base = settings.relay_url.trim_end_matches('/').to_string();
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(3600)).user_agent(format!("android-pilot-agent/{}", env!("CARGO_PKG_VERSION"))).build().map_err(|e| e.to_string())?;
+    let (mut sent, mut failed) = (0, 0);
+    for file in files {
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let rel = format!("from-laptop/{name}");
+        let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        if clean_path(&rel).is_none() || size == 0 || size > MAX_FILE {
+            log(&sh, "warn", &format!("Not sent: {name} (name or size not allowed)."));
+            failed += 1;
+            continue;
+        }
+        log(&sh, "info", &format!("Sending {name} to the Mac…"));
+        match upload_file(&client, &base, &key, &settings.device_id, &file, &rel, size, &["mac"]).await {
+            Ok(()) => { sent += 1; log(&sh, "info", &format!("Sent {name}.")) }
+            Err(why) => { failed += 1; log(&sh, "warn", &format!("Not sent: {name} ({why}).")) }
+        }
+    }
+    Ok(format!("{sent} sent{}", if failed > 0 { format!(", {failed} failed") } else { String::new() }))
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let log_file = app.path().app_log_dir().ok().map(|d| {
                 let _ = std::fs::create_dir_all(&d);
@@ -389,7 +615,7 @@ fn main() {
             tauri::async_runtime::spawn(bridge_loop(handle, sh));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_status, get_logs, clear_logs, pair_device, forget_connection, list_phones, check_update, install_update])
+        .invoke_handler(tauri::generate_handler![get_status, get_logs, clear_logs, pair_device, forget_connection, list_phones, pick_clips_folder, send_to_mac, check_update, install_update])
         .run(tauri::generate_context!())
         .expect("error while running the agent");
 }
@@ -397,6 +623,69 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_follow_the_same_rules_as_the_relay() {
+        for good in ["done/2026-12-28/style1/clip (1).mp4", "inbox/ambient/n3on/a.MOV", "from-laptop/ünï.mp4", "x.txt"] {
+            assert!(clean_path(good).is_some(), "{good}");
+        }
+        for bad in ["../x.mp4", "/abs/x.mp4", "a/../b.mp4", "a\\b.mp4", "inbox/.hid.mp4", "clip.exe", "a/b/c/d/e/f/g.mp4", "", "con.mp4", "a/nul.mp4", "a /x.mp4", "x.mp4 ", "a:b.mp4", "a/b*.mp4", "a\0b.mp4"] {
+            assert!(clean_path(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_the_relays_storage_host_is_allowed() {
+        assert!(storage_ok("https://29aea547cbe39d231b9b8482bcd14e5b.r2.cloudflarestorage.com/bucket/t/abc?X=1"));
+        for bad in ["http://29aea547cbe39d231b9b8482bcd14e5b.r2.cloudflarestorage.com/x", "https://evil.com/x", "https://29aea547cbe39d231b9b8482bcd14e5b.r2.cloudflarestorage.com.evil.com/x", "https://zzzz.r2.cloudflarestorage.com/x", "file:///etc/passwd"] {
+            assert!(!storage_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn existing_files_are_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("ap-test-{}", now()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.mp4");
+        assert_eq!(free_name(a.clone()), a);
+        std::fs::write(&a, b"x").unwrap();
+        assert_eq!(free_name(a.clone()), dir.join("a (2).mp4"));
+        std::fs::write(dir.join("a (2).mp4"), b"x").unwrap();
+        assert_eq!(free_name(a), dir.join("a (3).mp4"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Full laptop round trip against a local relay: needs RELAY, CODE (pairing code), ID_FILE (where the device id is written),
+    /// ROOT (clips folder) and a sender that sends to that id while this waits. Run by the shell script in the test notes.
+    #[tokio::test]
+    #[ignore]
+    async fn laptop_receives_and_sends() {
+        let relay = std::env::var("RELAY").unwrap();
+        let code: String = std::env::var("CODE").unwrap().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let root = PathBuf::from(std::env::var("ROOT").unwrap());
+        let key = SigningKey::generate(&mut OsRng);
+        let c = reqwest::Client::new();
+        let r = c.post(format!("{relay}/api/agent/pair")).json(&serde_json::json!({"code": code, "publicKey": B64.encode(key.verifying_key().to_bytes()), "name": "Rust laptop"})).send().await.unwrap();
+        let id = r.json::<serde_json::Value>().await.unwrap()["deviceId"].as_str().unwrap().to_string();
+        std::fs::write(std::env::var("ID_FILE").unwrap(), &id).unwrap();
+        let sh = Shared { bridge: Mutex::new(Bridge::default()), logs: Mutex::new(VecDeque::new()), log_file: Mutex::new(None), wake: tokio::sync::Notify::new() };
+        let settings = Settings { relay_url: relay.clone(), name: "t".into(), device_id: id.clone(), clips_root: root.to_string_lossy().into_owned() };
+        let want = root.join("done/2026-12-28/style1/rust test.mp4");
+        for _ in 0..60 {
+            sync_transfers(&c, root.clone(), &sh, &settings, &key).await;
+            if want.exists() { break; }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        assert!(want.exists(), "the clip should have arrived in the same folder layout");
+        assert_eq!(std::fs::read(&want).unwrap().len(), 1_500_000, "all bytes arrived");
+        assert!(!std::fs::read_dir(want.parent().unwrap()).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".part")), "no .part leftovers");
+        for l in sh.logs.lock().unwrap().iter() { println!("log: {}", l.msg); }
+        // and back to the Mac
+        let up = root.join("note.txt");
+        std::fs::write(&up, b"from the rust laptop").unwrap();
+        upload_file(&c, &relay, &key, &id, &up, "from-laptop/note.txt", 20, &["mac"]).await.unwrap();
+        println!("uploaded to the Mac");
+    }
 
     /// Live check against a relay: RELAY=http://127.0.0.1:3300 CODE=XXXXX-XXXXX cargo test relay -- --ignored --nocapture
     #[tokio::test]

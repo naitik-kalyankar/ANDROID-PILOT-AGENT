@@ -36,6 +36,7 @@ async function loadStatus() {
   text("bridge-title", `Bridge: ${LABEL[b.state] ?? b.state}`)
   text("bridge-detail", b.detail || (b.state === "connected" ? "The relay can reach this laptop and its phones." : ""))
   text("f-relay", s.relay_url || "–"); text("f-name", s.name || "–"); text("f-last", ago(b.last_ok))
+  text("root", s.clips_root); $("send-mac").disabled = !s.paired
   text("a-version", s.version); text("a-os", s.os === "macos" ? "macOS" : s.os === "windows" ? "Windows" : s.os)
   if (!formFilled) { $("relay").value = s.relay_url; $("name").value = s.name; formFilled = true }
   $("paired-note").hidden = !s.paired
@@ -109,6 +110,15 @@ $("check").addEventListener("click", async () => {
 $("install").addEventListener("click", async () => {
   $("install").disabled = true; msg("update-msg", "", "Downloading… the app restarts when it is done.")
   try { await invoke("install_update") } catch (err) { msg("update-msg", "bad", String(err)); $("install").disabled = false }
+})
+
+$("pick-root").addEventListener("click", async () => {
+  try { await invoke("pick_clips_folder"); msg("xfer-msg", "ok", "Clips folder changed."); loadStatus() } catch (e) { if (String(e) !== "cancelled") msg("xfer-msg", "bad", String(e)) }
+})
+$("send-mac").addEventListener("click", async () => {
+  $("send-mac").disabled = true; msg("xfer-msg", "", "Sending…")
+  try { msg("xfer-msg", "ok", await invoke("send_to_mac")) } catch (e) { msg("xfer-msg", String(e) === "cancelled" ? "" : "bad", String(e) === "cancelled" ? "" : String(e)) }
+  $("send-mac").disabled = false
 })
 
 loadStatus(); loadPhones()

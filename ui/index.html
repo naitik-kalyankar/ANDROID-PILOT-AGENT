@@ -31,6 +31,13 @@
         </dl>
       </div>
       <div class="card">
+        <strong>Clips</strong>
+        <p class="muted">Clips sent to this laptop are saved here, in the same folders as on the Mac. Nothing is ever overwritten or deleted.</p>
+        <p id="root" class="path"></p>
+        <div class="row"><button id="pick-root" class="ghost">Change folder</button><button id="send-mac">Send clips to the Mac…</button></div>
+        <p id="xfer-msg" class="msg" role="status" aria-live="polite"></p>
+      </div>
+      <div class="card">
         <div class="row between"><strong>Phones on this laptop</strong><button id="refresh-phones" class="ghost">Refresh</button></div>
         <ul id="phones" class="list"></ul>
         <p id="phones-empty" class="muted" hidden>No phone found. Plug one in with USB debugging on.</p>
